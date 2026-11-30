@@ -31,7 +31,13 @@ impl Layer {
             .chunks_exact(inp)
             .map(|r| r.iter().map(|&v| v as i32).sum())
             .collect();
-        Layer { out, inp, w, wsum, b }
+        Layer {
+            out,
+            inp,
+            w,
+            wsum,
+            b,
+        }
     }
 }
 
@@ -50,7 +56,12 @@ pub fn vnni_available() -> bool {
 
 /// Apply `layer` to `rows` rows stored contiguously in `xs` (rows x layer.inp).
 pub fn layer_forward(layer: &Layer, xs: &[i8], rows: usize) -> Vec<i8> {
-    layer_forward_impl(layer, xs, rows, vnni_available() && layer.inp % 64 == 0)
+    layer_forward_impl(
+        layer,
+        xs,
+        rows,
+        vnni_available() && layer.inp.is_multiple_of(64),
+    )
 }
 
 pub fn layer_forward_impl(layer: &Layer, xs: &[i8], rows: usize, use_vnni: bool) -> Vec<i8> {
@@ -105,13 +116,14 @@ unsafe fn tile_vnni(layer: &Layer, xtile: &[i8], ytile: &mut [i8]) {
             let mut acc = [_mm512_setzero_si512(); 4];
             for c in 0..chunks {
                 let wv = _mm512_loadu_si512(wrow.add(64 * c) as *const _);
-                for r in 0..rn {
-                    let xv = _mm512_loadu_si512(xu.as_ptr().add((r0 + r) * inp + 64 * c) as *const _);
-                    acc[r] = _mm512_dpbusd_epi32(acc[r], xv, wv);
+                for (r, a) in acc.iter_mut().enumerate().take(rn) {
+                    let xv =
+                        _mm512_loadu_si512(xu.as_ptr().add((r0 + r) * inp + 64 * c) as *const _);
+                    *a = _mm512_dpbusd_epi32(*a, xv, wv);
                 }
             }
-            for r in 0..rn {
-                let s = _mm512_reduce_add_epi32(acc[r]).wrapping_sub(corr);
+            for (r, &a) in acc.iter().enumerate().take(rn) {
+                let s = _mm512_reduce_add_epi32(a).wrapping_sub(corr);
                 ytile[(r0 + r) * out + j] = q(s, b);
             }
         }
@@ -124,7 +136,9 @@ mod tests {
     use super::*;
 
     fn lcg(state: &mut u64) -> u8 {
-        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         (*state >> 56) as u8
     }
 
@@ -139,13 +153,13 @@ mod tests {
             let mut w: Vec<i8> = (0..out * inp).map(|_| lcg(&mut s) as i8).collect();
             let mut xs: Vec<i8> = (0..rows * inp).map(|_| lcg(&mut s) as i8).collect();
             // Extreme rows/cols: all -128 and all 127 to exercise the offset trick.
-            for k in 0..inp {
-                w[k] = -128;
-                xs[k] = -128;
-                w[inp + k] = 127;
-                xs[inp + k] = 127;
-            }
-            let b: Vec<u32> = (0..out).map(|i| (i as u32).wrapping_mul(0x01000193)).collect();
+            w[..inp].fill(-128);
+            xs[..inp].fill(-128);
+            w[inp..2 * inp].fill(127);
+            xs[inp..2 * inp].fill(127);
+            let b: Vec<u32> = (0..out)
+                .map(|i| (i as u32).wrapping_mul(0x01000193))
+                .collect();
             let layer = Layer::new(out, inp, w, b);
             let a = layer_forward_impl(&layer, &xs, rows, false);
             let v = layer_forward_impl(&layer, &xs, rows, true);

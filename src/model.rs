@@ -26,13 +26,19 @@ impl Model {
                 let mut bb = vec![0u8; out * 4];
                 prg::fill(&seed, stream_b(l), 0, &mut bb);
                 let b = bb
-                    .chunks_exact(4)
-                    .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
                     .collect();
                 Layer::new(out, inp, w, b)
             })
             .collect();
-        Model { params, seed, layers }
+        Model {
+            params,
+            seed,
+            layers,
+        }
     }
 
     /// The `m * e` input bytes of `unit` (rows unit*m .. unit*m+m-1 of stream X).
@@ -40,7 +46,11 @@ impl Model {
         let p = &self.params;
         let row_bytes = p.e as u64;
         assert_eq!(out.len() as u64, p.m as u64 * row_bytes);
-        assert!(unit < p.unit_limit(), "unit {unit} outside the domain u < {} (SPEC.md §5)", p.unit_limit());
+        assert!(
+            unit < p.unit_limit(),
+            "unit {unit} outside the domain u < {} (SPEC.md §5)",
+            p.unit_limit()
+        );
         let first_row = unit * p.m as u64;
         let first_block = first_row * (row_bytes / 32);
         // SAFETY: i8 and u8 have identical size and alignment.
@@ -76,7 +86,12 @@ impl Model {
         let mut out = Vec::with_capacity(units.len());
         for batch in units.chunks(2048) {
             let ys = self.unit_outputs(batch);
-            out.extend(batch.iter().zip(ys.iter()).map(|(&u, y)| unit_digest(&self.seed, u, y)));
+            out.extend(
+                batch
+                    .iter()
+                    .zip(ys.iter())
+                    .map(|(&u, y)| unit_digest(&self.seed, u, y)),
+            );
         }
         out
     }
@@ -105,13 +120,13 @@ mod tests {
         let mut x = x0.to_vec();
         for layer in &model.layers {
             let mut y = vec![0i8; layer.out];
-            for j in 0..layer.out {
+            for (j, yj) in y.iter_mut().enumerate() {
                 let mut c: i64 = 0;
-                for k in 0..layer.inp {
-                    c += layer.w[j * layer.inp + k] as i64 * x[k] as i64;
+                for (k, &xk) in x.iter().enumerate() {
+                    c += layer.w[j * layer.inp + k] as i64 * xk as i64;
                 }
                 assert!(c >= i32::MIN as i64 && c <= i32::MAX as i64);
-                y[j] = q(c as i32, layer.b[j]);
+                *yj = q(c as i32, layer.b[j]);
             }
             x = y;
         }
@@ -144,8 +159,13 @@ mod tests {
         model.input_rows(p.unit_limit() - 1, &mut a);
         model.input_rows(0, &mut b);
         assert_ne!(a, b);
-        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.input_rows(p.unit_limit(), &mut a)));
-        assert!(r.is_err(), "unit 2^59 must be rejected (it would alias unit 0)");
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            model.input_rows(p.unit_limit(), &mut a)
+        }));
+        assert!(
+            r.is_err(),
+            "unit 2^59 must be rejected (it would alias unit 0)"
+        );
     }
 
     #[test]
@@ -164,7 +184,10 @@ mod tests {
         let model = Model::generate(p, [9u8; 32]);
         let mut x0 = vec![0i8; 64 * p.e as usize];
         for u in 0..(64 / p.m as u64) {
-            model.input_rows(u, &mut x0[(u as usize) * (p.m * p.e) as usize..][..(p.m * p.e) as usize]);
+            model.input_rows(
+                u,
+                &mut x0[(u as usize) * (p.m * p.e) as usize..][..(p.m * p.e) as usize],
+            );
         }
         let x1 = layer_forward(&model.layers[0], &x0, 64);
         let zeros = x1.iter().filter(|&&v| v == 0).count();

@@ -16,11 +16,11 @@ use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tpow::harness::config::Leaderboard;
+use tpow::harness::config::{Leaderboard, MAX_FIRST_UNIT};
 use tpow::harness::gpu::{self, GpuInfo, Sampler, TelemetrySummary};
 use tpow::harness::stats::{median, quantile};
 use tpow::harness::worker::{self, WorkerSetup};
-use tpow::harness::{rng, sandbox};
+use tpow::harness::{rng, sandbox, seccomp};
 use tpow::hexutil::{from_hex, to_hex};
 use tpow::spec::{DIGEST_BYTES, SEED_PREFIX};
 use tpow::{Model, Params};
@@ -49,7 +49,10 @@ fn parse_args() -> Args {
         solver: PathBuf::new(),
         beacon: None,
         note: String::new(),
-        gpu_index: std::env::var("TPOW_GPU_INDEX").ok().and_then(|s| s.parse().ok()).unwrap_or(0),
+        gpu_index: std::env::var("TPOW_GPU_INDEX")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0),
         units: None,
         warmup: None,
         trials: None,
@@ -98,7 +101,10 @@ fn parse_args() -> Args {
 }
 
 fn now_unix() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn git_commit() -> String {
@@ -112,28 +118,40 @@ fn git_commit() -> String {
 }
 
 fn sha256_file(p: &Path) -> String {
-    std::fs::read(p).map(|b| to_hex(&Sha256::digest(&b))).unwrap_or_else(|_| "unreadable".into())
+    std::fs::read(p)
+        .map(|b| to_hex(&Sha256::digest(&b)))
+        .unwrap_or_else(|_| "unreadable".into())
 }
 
 /// Beacon round + 32-byte randomness from a drand `public/latest` JSON.
-fn load_beacon(path: &Option<String>) -> (u64, [u8; 32], Value) {
-    let Some(p) = path else { return (0, [0u8; 32], Value::Null) };
-    let parsed = std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
+/// Returns `(round, randomness, raw_json, valid)`.
+fn load_beacon(path: &Option<String>) -> (u64, [u8; 32], Value, bool) {
+    let Some(p) = path else {
+        return (0, [0u8; 32], Value::Null, false);
+    };
+    let parsed = std::fs::read_to_string(p)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok());
     match parsed {
         Some(v) => {
             let round = v["round"].as_u64().unwrap_or(0);
-            let rnd = v["randomness"].as_str().and_then(|s| from_hex(s).ok()).filter(|b| b.len() == 32);
+            let rnd = v["randomness"]
+                .as_str()
+                .and_then(|s| from_hex(s).ok())
+                .filter(|b| b.len() == 32);
             match rnd {
-                Some(b) => (round, b.try_into().unwrap(), v),
-                None => {
-                    eprintln!("warning: beacon file {p} has no 32-byte randomness; using none");
-                    (0, [0u8; 32], Value::Null)
+                Some(b) if round > 0 => (round, b.try_into().unwrap(), v, true),
+                _ => {
+                    eprintln!(
+                        "warning: beacon file {p} missing positive round or 32-byte randomness; using none"
+                    );
+                    (0, [0u8; 32], Value::Null, false)
                 }
             }
         }
         None => {
             eprintln!("warning: could not read beacon file {p}; using none");
-            (0, [0u8; 32], Value::Null)
+            (0, [0u8; 32], Value::Null, false)
         }
     }
 }
@@ -149,12 +167,55 @@ fn derive_seed(beacon: &[u8; 32], round: u64, nonce: &[u8; 32], trial: u32) -> [
     h.finalize().into()
 }
 
+/// Parse an optional `TPOW_GPU_MINOR` override: unset or empty means auto-detect;
+/// any non-empty invalid value fails closed.
+fn parse_gpu_minor_override(
+    raw: Result<String, std::env::VarError>,
+) -> Result<Option<u32>, String> {
+    match raw {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err("invalid non-UTF-8 TPOW_GPU_MINOR".into()),
+        Ok(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                trimmed.parse::<u32>().map(Some).map_err(|_| {
+                    format!("invalid TPOW_GPU_MINOR {s:?}: expected non-negative integer")
+                })
+            }
+        }
+    }
+}
+
+/// Default power-limit gate: both readings must be finite and within 1 W.
+fn power_limit_matches_default(limit_w: f64, default_w: f64) -> bool {
+    limit_w.is_finite() && default_w.is_finite() && (limit_w - default_w).abs() <= 1.0
+}
+
+/// Physical ceiling for one trial (TOPS):
+/// `peak * max(1.0, max_sm_clock / ref_clock) * 1.03 + ceiling_extra_tops`.
+fn physical_ceiling_tops(
+    peak_tops: f64,
+    ref_clock_mhz: f64,
+    max_sm_clock_mhz: Option<f64>,
+    extra_tops: f64,
+) -> f64 {
+    let max_clock = max_sm_clock_mhz
+        .filter(|c| c.is_finite())
+        .unwrap_or(ref_clock_mhz);
+    peak_tops * (max_clock / ref_clock_mhz).max(1.0) * 1.03 + extra_tops
+}
+
 struct Ctx {
     args: Args,
     lb: Leaderboard,
     params: Params,
+    n_units: u64,
     gpu: Option<GpuInfo>,
     use_bwrap: bool,
+    seccomp_active: bool,
+    quiet_stderr: bool,
     results_tsv: PathBuf,
 }
 
@@ -163,14 +224,26 @@ fn fail(ctx: &Ctx, reason: &str, report: &mut Value) -> ! {
     report["status"] = json!("FAIL");
     report["fail_reason"] = json!(reason);
     write_json(&ctx.args.out_dir.join("run.json"), report);
-    append_tsv(ctx, "FAIL", None, None, &format!("{} | {}", ctx.args.note, reason));
+    append_tsv(
+        ctx,
+        "FAIL",
+        None,
+        None,
+        &format!("{} | {}", ctx.args.note, reason),
+    );
     std::process::exit(1)
 }
 
 fn write_json(p: &Path, v: &Value) -> bool {
-    let tmp = p.with_extension("json.tmp");
-    let ok = std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap() + "\n").is_ok() && std::fs::rename(&tmp, p).is_ok();
+    let fname = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output.json");
+    let tmp = p.with_file_name(format!(".{fname}.tmp.{}", std::process::id()));
+    let body = serde_json::to_string_pretty(v).unwrap() + "\n";
+    let ok = std::fs::write(&tmp, body).is_ok() && std::fs::rename(&tmp, p).is_ok();
     if !ok {
+        let _ = std::fs::remove_file(&tmp);
         eprintln!("warning: could not write {}", p.display());
     }
     ok
@@ -178,9 +251,16 @@ fn write_json(p: &Path, v: &Value) -> bool {
 
 fn append_tsv(ctx: &Ctx, status: &str, score: Option<f64>, median_s: Option<f64>, note: &str) {
     let new = !ctx.results_tsv.exists();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&ctx.results_tsv) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&ctx.results_tsv)
+    {
         if new {
-            let _ = writeln!(f, "timestamp\tcommit\tleaderboard\tstatus\tscore_tops\tmedian_s\tunits\tgpu\tnote");
+            let _ = writeln!(
+                f,
+                "timestamp\tcommit\tleaderboard\tstatus\tscore_tops\tmedian_s\tunits\tgpu\tnote"
+            );
         }
         let _ = writeln!(
             f,
@@ -191,8 +271,11 @@ fn append_tsv(ctx: &Ctx, status: &str, score: Option<f64>, median_s: Option<f64>
             status,
             score.map(|s| format!("{s:.3}")).unwrap_or_default(),
             median_s.map(|s| format!("{s:.4}")).unwrap_or_default(),
-            ctx.args.units.unwrap_or(ctx.lb.units_per_trial),
-            ctx.gpu.as_ref().map(|g| g.name.clone()).unwrap_or_else(|| "none".into()),
+            ctx.n_units,
+            ctx.gpu
+                .as_ref()
+                .map(|g| g.name.clone())
+                .unwrap_or_else(|| "none".into()),
             note.replace(['\t', '\n'], " ")
         );
     }
@@ -215,13 +298,18 @@ fn setup_for<'a>(ctx: &'a Ctx, label: &str) -> WorkerSetup<'a> {
         init_timeout: Duration::from_secs(ctx.lb.init_timeout_s),
         run_timeout: Duration::from_secs(ctx.lb.trial_timeout_s),
         stderr_prefix: format!("[worker:{label}]"),
-        forbid_processes: !allow_fork(),
-        quiet_stderr: std::env::var_os("TPOW_QUIET_WORKER").is_some_and(|v| v == "1"),
+        forbid_processes: ctx.seccomp_active,
+        quiet_stderr: ctx.quiet_stderr,
     }
 }
 
 /// Compare solver digests against the reference on `indices`; returns mismatches.
-fn audit(model: &Model, digests: &[u8], first_unit: u64, indices: &[u64]) -> Vec<(u64, String, String)> {
+fn audit(
+    model: &Model,
+    digests: &[u8],
+    first_unit: u64,
+    indices: &[u64],
+) -> Vec<(u64, String, String)> {
     let units: Vec<u64> = indices.iter().map(|&i| first_unit + i).collect();
     let want = model.unit_digests(&units);
     let mut bad = Vec::new();
@@ -243,23 +331,56 @@ fn main() {
     let params = Params::by_name(&lb.function).unwrap();
     let out_dir = args.out_dir.clone();
     if let Err(e) = std::fs::create_dir_all(&out_dir) {
-        eprintln!("tpow-bench: cannot create output directory {}: {e}", out_dir.display());
+        eprintln!(
+            "tpow-bench: cannot create output directory {}: {e}",
+            out_dir.display()
+        );
         std::process::exit(2)
     }
     let _ = std::fs::remove_file(out_dir.join("score.json"));
-    let overrides = args.units.is_some() || args.warmup.is_some() || args.trials.is_some() || args.audit.is_some();
-    let n_units = args.units.unwrap_or(lb.units_per_trial).max(2);
+    let overrides = args.units.is_some()
+        || args.warmup.is_some()
+        || args.trials.is_some()
+        || args.audit.is_some();
+    let n_units = args.units.unwrap_or(lb.units_per_trial);
     let n_warm = args.warmup.unwrap_or(lb.warmup_trials);
-    let n_meas = args.trials.unwrap_or(lb.measured_trials).max(1);
+    let n_meas = args.trials.unwrap_or(lb.measured_trials);
     let k_audit = args.audit.unwrap_or(lb.audit_samples_per_trial);
+    if n_units < 2 {
+        eprintln!("tpow-bench: --units must be >= 2 (got {n_units})");
+        std::process::exit(2)
+    }
+    if n_meas == 0 {
+        eprintln!("tpow-bench: --trials must be >= 1 (got 0)");
+        std::process::exit(2)
+    }
+    if MAX_FIRST_UNIT as u128 + n_units as u128 > params.unit_limit() as u128 {
+        eprintln!(
+            "tpow-bench: units ({n_units}) with random first_unit < 2^40 exceeds unit limit ({})",
+            params.unit_limit()
+        );
+        std::process::exit(2)
+    }
+    if n_units
+        .checked_mul(DIGEST_BYTES as u64)
+        .and_then(|b| usize::try_from(b).ok())
+        .is_none()
+    {
+        eprintln!("tpow-bench: units ({n_units}) * {DIGEST_BYTES} overflows usize");
+        std::process::exit(2)
+    }
 
+    let quiet_stderr = std::env::var_os("TPOW_QUIET_WORKER").is_some_and(|v| v == "1");
     let mut ctx = Ctx {
         results_tsv: out_dir.join("results.tsv"),
         args,
         lb,
         params,
+        n_units,
         gpu: None,
         use_bwrap: false,
+        seccomp_active: false,
+        quiet_stderr,
     };
     let mut report = json!({
         "harness": "tpow-bench",
@@ -272,13 +393,24 @@ fn main() {
         "ops_per_unit": ctx.params.ops_per_unit(),
         "units_per_trial": n_units,
         "overrides": overrides,
+        "quiet_stderr": ctx.quiet_stderr,
         "solver_sha256": sha256_file(&ctx.args.solver),
         "note": ctx.args.note,
     });
 
-    println!("=== tpow-bench: {} ({}) ===", ctx.lb.name, ctx.params.name());
-    println!("  units/trial : {n_units}  ({:.3e} int8 ops)", n_units as f64 * ctx.params.ops_per_unit() as f64);
-    println!("  trials      : {n_warm} warm-up + {n_meas} measured, {k_audit} audited units each");
+    let audited_per_trial = k_audit.saturating_add(2).min(n_units);
+    println!(
+        "=== tpow-bench: {} ({}) ===",
+        ctx.lb.name,
+        ctx.params.name()
+    );
+    println!(
+        "  units/trial : {n_units}  ({:.3e} int8 ops)",
+        n_units as f64 * ctx.params.ops_per_unit() as f64
+    );
+    println!(
+        "  trials      : {n_warm} warm-up + {n_meas} measured, {audited_per_trial} audited units each ({k_audit} random + endpoints)"
+    );
 
     // ── Hardware ────────────────────────────────────────────────────────────
     if let Some(req) = ctx.lb.gpu.clone() {
@@ -286,22 +418,53 @@ fn main() {
             Ok(g) => g,
             Err(e) => fail(&ctx, &format!("GPU query failed: {e}"), &mut report),
         };
-        println!("  gpu         : {} [{}] driver {} cc {} power {}/{} W max SM {} MHz",
-            g.name, g.uuid, g.driver_version, g.compute_cap, g.power_limit_w, g.power_default_limit_w, g.clocks_max_sm_mhz);
+        println!(
+            "  gpu         : {} [{}] driver {} cc {} power {}/{} W max SM {} MHz",
+            g.name,
+            g.uuid,
+            g.driver_version,
+            g.compute_cap,
+            g.power_limit_w,
+            g.power_default_limit_w,
+            g.clocks_max_sm_mhz
+        );
         report["gpu"] = json!(g);
         ctx.gpu = Some(g.clone());
         for s in &req.name_must_contain {
             if !g.name.contains(s.as_str()) {
-                fail(&ctx, &format!("GPU {:?} does not match leaderboard (needs {:?})", g.name, s), &mut report);
+                fail(
+                    &ctx,
+                    &format!(
+                        "GPU {:?} does not match leaderboard (needs {:?})",
+                        g.name, s
+                    ),
+                    &mut report,
+                );
             }
         }
         for s in &req.name_must_not_contain {
             if g.name.contains(s.as_str()) {
-                fail(&ctx, &format!("GPU {:?} does not match leaderboard (must not contain {:?})", g.name, s), &mut report);
+                fail(
+                    &ctx,
+                    &format!(
+                        "GPU {:?} does not match leaderboard (must not contain {:?})",
+                        g.name, s
+                    ),
+                    &mut report,
+                );
             }
         }
-        if req.require_default_power_limit && (g.power_limit_w - g.power_default_limit_w).abs() > 1.0 {
-            fail(&ctx, &format!("power limit {} W differs from default {} W", g.power_limit_w, g.power_default_limit_w), &mut report);
+        if req.require_default_power_limit
+            && !power_limit_matches_default(g.power_limit_w, g.power_default_limit_w)
+        {
+            fail(
+                &ctx,
+                &format!(
+                    "power limit {} W differs from default {} W (or could not be read)",
+                    g.power_limit_w, g.power_default_limit_w
+                ),
+                &mut report,
+            );
         }
         if let Err(e) = gpu::wait_quiescent(g.index, Duration::from_secs(60)) {
             fail(&ctx, &e, &mut report);
@@ -310,46 +473,101 @@ fn main() {
         println!("  gpu         : none required (development leaderboard)");
     }
 
-    // ── Sandbox ─────────────────────────────────────────────────────────────
-    let have_bwrap = sandbox::bwrap_path().is_some();
+    // ── Sandbox & Seccomp ───────────────────────────────────────────────────
+    if cfg!(not(target_os = "linux")) && (ctx.lb.official || ctx.lb.sandbox == "bwrap") {
+        fail(
+            &ctx,
+            "official or sandboxed leaderboards require Linux (bubblewrap + seccomp)",
+            &mut report,
+        );
+    }
+    let have_bwrap = cfg!(target_os = "linux") && sandbox::bwrap_path().is_some();
     ctx.use_bwrap = have_bwrap && std::env::var("TPOW_UNSAFE_NO_SANDBOX").is_err();
     if !ctx.use_bwrap {
         if ctx.lb.sandbox == "bwrap" {
-            fail(&ctx, "bubblewrap is required by this leaderboard but not available (run ./setup.sh)", &mut report);
+            fail(
+                &ctx,
+                "bubblewrap is required by this leaderboard but not available (run ./setup.sh)",
+                &mut report,
+            );
         }
-        eprintln!("!! no sandbox: running the worker UNCONFINED (development only, never official)");
+        eprintln!(
+            "!! no sandbox: running the worker UNCONFINED (development only, never official)"
+        );
     }
-    println!("  sandbox     : {}", if ctx.use_bwrap { "bubblewrap" } else { "NONE" });
+    println!(
+        "  sandbox     : {}",
+        if ctx.use_bwrap { "bubblewrap" } else { "NONE" }
+    );
     report["sandbox"] = json!(if ctx.use_bwrap { "bwrap" } else { "none" });
     if allow_fork() {
         eprintln!("!! TPOW_ALLOW_FORK=1: workers may create processes, the CPU budget is not enforceable (never official)");
+        ctx.seccomp_active = false;
+    } else if seccomp::is_supported() {
+        ctx.seccomp_active = true;
+    } else if cfg!(target_os = "linux") {
+        fail(
+            &ctx,
+            "no seccomp policy for this architecture (set TPOW_ALLOW_FORK=1 for unofficial runs)",
+            &mut report,
+        );
+    } else {
+        eprintln!("!! seccomp process filtering is unavailable on this OS (development only, never official)");
+        ctx.seccomp_active = false;
     }
     report["allow_fork"] = json!(allow_fork());
-    // Fail closed if the selected GPU's device node is unknown: the sandbox
-    // would otherwise expose no GPU (or, before the fix, every GPU). H5.
+    report["seccomp"] = json!(ctx.seccomp_active);
+    // Fail closed if the selected GPU's device node is unknown or absent: the
+    // sandbox would otherwise expose no GPU (or, before H5, every GPU).
     if let Some(g) = ctx.gpu.as_mut() {
-        if let Some(m) = std::env::var("TPOW_GPU_MINOR").ok().and_then(|v| v.parse().ok()) {
-            g.device_minor = Some(m);
+        match parse_gpu_minor_override(std::env::var("TPOW_GPU_MINOR")) {
+            Ok(Some(m)) => g.device_minor = Some(m),
+            Ok(None) => {}
+            Err(e) => fail(&ctx, &e, &mut report),
         }
-        if ctx.use_bwrap && g.device_minor.is_none() {
-            let reason = format!(
-                "cannot determine /dev/nvidia<minor> of GPU {} (bus {}); refusing to guess. Set TPOW_GPU_MINOR if /proc/driver/nvidia is unavailable",
-                g.index, g.pci_bus_id
-            );
-            fail(&ctx, &reason, &mut report);
+        if ctx.use_bwrap {
+            match g.device_minor {
+                None => {
+                    let reason = format!(
+                        "cannot determine /dev/nvidia<minor> of GPU {} (bus {}); refusing to guess. Set TPOW_GPU_MINOR if /proc/driver/nvidia is unavailable",
+                        g.index, g.pci_bus_id
+                    );
+                    fail(&ctx, &reason, &mut report);
+                }
+                Some(m) => {
+                    if let Err(e) = sandbox::validate_gpu_node(m) {
+                        fail(&ctx, &e, &mut report);
+                    }
+                }
+            }
         }
     }
 
-    let (round, beacon_rand, beacon_json) = load_beacon(&ctx.args.beacon);
-    report["beacon"] = json!({"round": round, "randomness": to_hex(&beacon_rand), "raw": beacon_json});
-    println!("  beacon      : {}", if round > 0 { format!("drand round {round}") } else { "none (harness randomness only)".into() });
+    let (round, beacon_rand, beacon_json, beacon_valid) = load_beacon(&ctx.args.beacon);
+    report["beacon"] = json!({
+        "valid": beacon_valid,
+        "round": round,
+        "randomness": to_hex(&beacon_rand),
+        "raw": beacon_json,
+    });
+    println!(
+        "  beacon      : {}",
+        if beacon_valid {
+            format!("drand round {round}")
+        } else {
+            "none (harness randomness only)".into()
+        }
+    );
 
     // ── Conformance: fixed public seed, every unit checked ─────────────────
     let conf_seed: [u8; 32] = core::array::from_fn(|i| i as u8);
-    let n_conf = ctx.lb.conformance_units.max(1);
+    let n_conf = ctx.lb.conformance_units;
     println!("\n-- conformance ({n_conf} units, public KAT seed, untimed) --");
-    let w = worker::spawn(&setup_for(&ctx, "conformance")).unwrap_or_else(|e| fail(&ctx, &e, &mut report));
-    let out = w.run(&conf_seed, 0, n_conf).unwrap_or_else(|e| fail(&ctx, &format!("conformance: {e}"), &mut report));
+    let w = worker::spawn(&setup_for(&ctx, "conformance"))
+        .unwrap_or_else(|e| fail(&ctx, &e, &mut report));
+    let out = w
+        .run(&conf_seed, 0, n_conf)
+        .unwrap_or_else(|e| fail(&ctx, &format!("conformance: {e}"), &mut report));
     let conf_model = Model::generate(ctx.params, conf_seed);
     let all: Vec<u64> = (0..n_conf).collect();
     let bad = audit(&conf_model, &out.digests, 0, &all);
@@ -370,10 +588,15 @@ fn main() {
     let ops_trial = n_units as f64 * ctx.params.ops_per_unit() as f64;
     for t in 0..(n_warm + n_meas) {
         let phase = if t < n_warm { "warmup" } else { "measured" };
-        let w = worker::spawn(&setup_for(&ctx, &format!("{phase}{t}"))).unwrap_or_else(|e| fail(&ctx, &e, &mut report));
+        let w = worker::spawn(&setup_for(&ctx, &format!("{phase}{t}")))
+            .unwrap_or_else(|e| fail(&ctx, &e, &mut report));
         let mut gate = json!(null);
         if let (Some(g), Some(c)) = (&ctx.gpu, ctx.lb.thermal_gate_c) {
-            let (waited, temp, ok) = gpu::thermal_gate(g.index, c, Duration::from_secs(ctx.lb.thermal_gate_max_wait_s));
+            let (waited, temp, ok) = gpu::thermal_gate(
+                g.index,
+                c,
+                Duration::from_secs(ctx.lb.thermal_gate_max_wait_s),
+            );
             gate = json!({"gate_c": c, "waited_s": waited, "temp_c": temp, "reached": ok});
         }
         // Private randomness is drawn only now, after the worker declared READY.
@@ -381,11 +604,12 @@ fn main() {
         let seed = derive_seed(&beacon_rand, round, &nonce, t);
         // Random unit range, so the ABI's `first_unit` path is exercised and a
         // solver cannot assume units start at 0 (S2). Well inside the u < 2^59 domain.
-        let first_unit = rng::below(1u64 << 40);
+        let first_unit = rng::below(MAX_FIRST_UNIT);
         let sampler = ctx.gpu.as_ref().and_then(|g| Sampler::start(g.index, 100));
         let res = w.run(&seed, first_unit, n_units);
         let tel = sampler.map(|s| s.stop()).unwrap_or_default();
-        let out = res.unwrap_or_else(|e| fail(&ctx, &format!("trial {t} ({phase}): {e}"), &mut report));
+        let out =
+            res.unwrap_or_else(|e| fail(&ctx, &format!("trial {t} ({phase}): {e}"), &mut report));
         let tops = ops_trial / out.seconds / 1e12;
         let cores = out.cpu_seconds / out.seconds;
 
@@ -394,7 +618,10 @@ fn main() {
         let bad = audit(&model, &out.digests, first_unit, &idx);
         audited_total += idx.len() as u64;
         let gpu_col = if tel.samples > 0 {
-            format!("sm {:>5.0} MHz {:>4.0} W {:>3.0} C", tel.sm_clock_mhz_mean, tel.power_w_mean, tel.temp_c_max)
+            format!(
+                "sm {:>5.0} MHz {:>4.0} W {:>3.0} C",
+                tel.sm_clock_mhz_mean, tel.power_w_mean, tel.temp_c_max
+            )
         } else {
             "no gpu telemetry".to_string()
         };
@@ -417,20 +644,24 @@ fn main() {
             fail(&ctx, &format!("audit failed in trial {t}: {} of {} sampled units wrong; first: unit {u} got {got} expected {want}", bad.len(), idx.len()), &mut report);
         }
         if let Some(req) = ctx.lb.gpu.as_ref().filter(|r| r.peak_int8_dense_tops > 0.0) {
-            let max_clock = ctx.gpu.as_ref().map(|g| g.clocks_max_sm_mhz).filter(|c| c.is_finite()).unwrap_or(req.peak_reference_clock_mhz);
-            let ceiling = req.peak_int8_dense_tops * (max_clock / req.peak_reference_clock_mhz).max(1.0) * 1.03 + req.ceiling_extra_tops;
-            if tops > ceiling {
+            let ceiling = physical_ceiling_tops(
+                req.peak_int8_dense_tops,
+                req.peak_reference_clock_mhz,
+                ctx.gpu.as_ref().map(|g| g.clocks_max_sm_mhz),
+                req.ceiling_extra_tops,
+            );
+            if !tops.is_finite() || !ceiling.is_finite() || tops > ceiling {
                 fail(&ctx, &format!("trial {t}: {tops:.1} TOPS exceeds the physical ceiling {ceiling:.1} TOPS of this host; result held for human review (not a verdict on correctness: all audits passed)"), &mut report);
+            }
+        }
+        if let Some(budget) = ctx.lb.cpu_budget_cores {
+            if !cores.is_finite() || cores > budget {
+                fail(&ctx, &format!("trial {t} ({phase}): worker used {cores:.2} CPU cores on average, budget is {budget} (GPU-only leaderboard)"), &mut report);
             }
         }
         if t < n_warm {
             warm_secs.push(out.seconds);
         } else {
-            if let Some(budget) = ctx.lb.cpu_budget_cores {
-                if cores > budget {
-                    fail(&ctx, &format!("trial {t}: worker used {cores:.2} CPU cores on average, budget is {budget} (GPU-only leaderboard)"), &mut report);
-                }
-            }
             meas_secs.push(out.seconds);
             meas_tops.push(tops);
             meas_cpu.push(cores);
@@ -443,12 +674,33 @@ fn main() {
     let score = ops_trial / med_s / 1e12;
     let tmin = meas_tops.iter().cloned().fold(f64::INFINITY, f64::min);
     let tmax = meas_tops.iter().cloned().fold(0.0, f64::max);
-    let official = ctx.lb.official && !overrides && ctx.use_bwrap && !allow_fork();
+    let official = cfg!(target_os = "linux")
+        && ctx.lb.official
+        && !overrides
+        && ctx.use_bwrap
+        && ctx.seccomp_active;
     let tel_med = |f: &dyn Fn(&TelemetrySummary) -> f64| {
         let v: Vec<f64> = meas_tel.iter().map(f).filter(|x| x.is_finite()).collect();
-        if v.is_empty() { Value::Null } else { json!(median(&v)) }
+        if v.is_empty() {
+            Value::Null
+        } else {
+            json!(median(&v))
+        }
     };
-    let pct_peak = ctx.lb.gpu.as_ref().filter(|g| g.peak_int8_dense_tops > 0.0).map(|g| 100.0 * score / g.peak_int8_dense_tops);
+    let tel_max = |f: &dyn Fn(&TelemetrySummary) -> f64| {
+        let v: Vec<f64> = meas_tel.iter().map(f).filter(|x| x.is_finite()).collect();
+        if v.is_empty() {
+            Value::Null
+        } else {
+            json!(v.into_iter().fold(f64::NEG_INFINITY, f64::max))
+        }
+    };
+    let pct_peak = ctx
+        .lb
+        .gpu
+        .as_ref()
+        .filter(|g| g.peak_int8_dense_tops > 0.0)
+        .map(|g| 100.0 * score / g.peak_int8_dense_tops);
     let metrics = json!({
         "unit": "verified effective INT8 TOPS (median of measured trials)",
         "function": ctx.params.name(),
@@ -469,7 +721,7 @@ fn main() {
         "cpu_cores_max": meas_cpu.iter().cloned().fold(0.0, f64::max),
         "sm_clock_mhz_median": tel_med(&|t| t.sm_clock_mhz_mean),
         "power_w_median": tel_med(&|t| t.power_w_mean),
-        "temp_c_max": tel_med(&|t| t.temp_c_max),
+        "temp_c_max": tel_max(&|t| t.temp_c_max),
         "throttle_reasons_or": meas_tel.iter().map(|t| t.throttle_reasons_or.clone()).collect::<Vec<_>>(),
         "audited_units": audited_total,
         "audit_failures": 0,
@@ -496,4 +748,55 @@ fn main() {
     println!("  audited     : {audited_total} units + {n_conf} conformance units, 0 mismatches");
     println!("  official    : {official}");
     println!("=== tpow-bench OK ===");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_limit_gate_fails_closed_on_nan() {
+        assert!(power_limit_matches_default(700.0, 700.0));
+        assert!(power_limit_matches_default(699.5, 700.0));
+        assert!(!power_limit_matches_default(650.0, 700.0));
+        assert!(!power_limit_matches_default(f64::NAN, 700.0));
+        assert!(!power_limit_matches_default(700.0, f64::NAN));
+        assert!(!power_limit_matches_default(f64::INFINITY, 700.0));
+
+        // TPOW_GPU_MINOR override: unset/empty -> None, valid integer -> Some, invalid -> Err.
+        assert_eq!(
+            parse_gpu_minor_override(Err(std::env::VarError::NotPresent)),
+            Ok(None)
+        );
+        assert_eq!(parse_gpu_minor_override(Ok("".into())), Ok(None));
+        assert_eq!(parse_gpu_minor_override(Ok("  ".into())), Ok(None));
+        assert_eq!(parse_gpu_minor_override(Ok("3".into())), Ok(Some(3)));
+        assert!(parse_gpu_minor_override(Ok("abc".into())).is_err());
+        assert!(parse_gpu_minor_override(Ok("-1".into())).is_err());
+    }
+
+    #[test]
+    fn physical_ceiling_matches_formula_and_extra_tops() {
+        let gpu_only = physical_ceiling_tops(1979.0, 1830.0, Some(1980.0), 0.0);
+        assert!((gpu_only - (1979.0 * (1980.0 / 1830.0) * 1.03)).abs() < 1e-6);
+        let gpucpu = physical_ceiling_tops(1979.0, 1830.0, Some(1980.0), 600.0);
+        assert!((gpucpu - (gpu_only + 600.0)).abs() < 1e-6);
+        // Reported max clock below reference clamps ratio to 1.0.
+        let low_clk = physical_ceiling_tops(1979.0, 1830.0, Some(1500.0), 0.0);
+        assert!((low_clk - 1979.0 * 1.03).abs() < 1e-6);
+        // Non-finite max clock falls back to reference clock.
+        let nan_clk = physical_ceiling_tops(1979.0, 1830.0, Some(f64::NAN), 0.0);
+        assert!((nan_clk - 1979.0 * 1.03).abs() < 1e-6);
+    }
+
+    #[test]
+    fn seed_derivation_depends_on_every_input() {
+        let b = [0x11u8; 32];
+        let n = [0x22u8; 32];
+        let s0 = derive_seed(&b, 100, &n, 0);
+        assert_ne!(s0, derive_seed(&b, 101, &n, 0));
+        assert_ne!(s0, derive_seed(&b, 100, &n, 1));
+        assert_ne!(s0, derive_seed(&[0x12u8; 32], 100, &n, 0));
+        assert_ne!(s0, derive_seed(&b, 100, &[0x23u8; 32], 0));
+    }
 }

@@ -44,12 +44,37 @@ struct Arch {
     clone3: u32,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+const ARCH_X86_64: Arch = Arch {
+    audit: 0xC000_003E,
+    x32_bit: true,
+    fork: Some(57),
+    vfork: Some(58),
+    clone: 56,
+    clone3: 435,
+};
+
+#[cfg_attr(not(test), allow(dead_code))]
+const ARCH_AARCH64: Arch = Arch {
+    audit: 0xC000_00B7,
+    x32_bit: false,
+    fork: None,
+    vfork: None,
+    clone: 220,
+    clone3: 435,
+};
+
 #[cfg(target_arch = "x86_64")]
-const ARCH: Option<Arch> = Some(Arch { audit: 0xC000_003E, x32_bit: true, fork: Some(57), vfork: Some(58), clone: 56, clone3: 435 });
+const ARCH: Option<Arch> = Some(ARCH_X86_64);
 #[cfg(target_arch = "aarch64")]
-const ARCH: Option<Arch> = Some(Arch { audit: 0xC000_00B7, x32_bit: false, fork: None, vfork: None, clone: 220, clone3: 435 });
+const ARCH: Option<Arch> = Some(ARCH_AARCH64);
 #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
 const ARCH: Option<Arch> = None;
+
+/// Whether the host OS and architecture support installing the seccomp filter.
+pub fn is_supported() -> bool {
+    cfg!(target_os = "linux") && ARCH.is_some()
+}
 
 #[derive(Clone, Copy)]
 enum Jump {
@@ -70,7 +95,10 @@ enum Ins {
 /// The compiled filter as `struct sock_filter[]` (8 bytes per instruction),
 /// or `None` on architectures without a policy.
 pub fn no_new_processes_filter() -> Option<Vec<u8>> {
-    let a = ARCH?;
+    Some(filter_for_arch(ARCH?))
+}
+
+fn filter_for_arch(a: Arch) -> Vec<u8> {
     let mut p = vec![
         Ins::Ld(OFF_ARCH),
         Ins::J(BPF_JEQ_K, a.audit, Jump::Next, Jump::Deny),
@@ -93,7 +121,7 @@ pub fn no_new_processes_filter() -> Option<Vec<u8>> {
     p.push(Ins::Ret(SECCOMP_RET_ERRNO | EPERM));
     p.push(Ins::Label(Jump::NoSys));
     p.push(Ins::Ret(SECCOMP_RET_ERRNO | ENOSYS));
-    Some(assemble(&p))
+    assemble(&p)
 }
 
 fn assemble(p: &[Ins]) -> Vec<u8> {
@@ -143,24 +171,35 @@ fn assemble(p: &[Ins]) -> Vec<u8> {
 ///
 /// # Safety
 /// Call only in a freshly forked child before `exec`; `prog` must outlive the call.
+#[cfg(target_os = "linux")]
 pub unsafe fn install(prog: &[u8]) -> std::io::Result<()> {
     #[repr(C)]
     struct SockFprog {
         len: u16,
         filter: *const u8,
     }
-    let fprog = SockFprog { len: (prog.len() / 8) as u16, filter: prog.as_ptr() };
+    let fprog = SockFprog {
+        len: (prog.len() / 8) as u16,
+        filter: prog.as_ptr(),
+    };
     if libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 {
         return Err(std::io::Error::last_os_error());
     }
     const SECCOMP_SET_MODE_FILTER: libc::c_long = 1;
-    if libc::syscall(libc::SYS_seccomp, SECCOMP_SET_MODE_FILTER, 0 as libc::c_long, &fprog as *const SockFprog) != 0 {
+    if libc::syscall(
+        libc::SYS_seccomp,
+        SECCOMP_SET_MODE_FILTER,
+        0 as libc::c_long,
+        &fprog as *const SockFprog,
+    ) != 0
+    {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
 /// The filter in an inheritable memfd, positioned at offset 0, for `bwrap --seccomp FD`.
+#[cfg(target_os = "linux")]
 pub fn filter_memfd(prog: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
     use std::io::{Seek, Write};
     use std::os::fd::{FromRawFd, OwnedFd};
@@ -179,27 +218,123 @@ pub fn filter_memfd(prog: &[u8]) -> std::io::Result<std::os::fd::OwnedFd> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::process::CommandExt;
-    use std::process::Command;
 
-    fn run_filtered(script: &str) -> std::process::Output {
-        let prog = no_new_processes_filter().expect("supported arch");
-        let mut c = Command::new("/bin/sh");
-        c.args(["-c", script]);
-        unsafe {
-            c.pre_exec(move || install(&prog));
+    /// Minimal classic-BPF evaluator matching the kernel's `seccomp_data` layout.
+    fn eval_bpf(prog: &[u8], arch: u32, nr: u32, arg0_lo: u32) -> u32 {
+        assert!(prog.len().is_multiple_of(8));
+        let insns: Vec<(u16, u8, u8, u32)> = prog
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| {
+                (
+                    u16::from_ne_bytes([c[0], c[1]]),
+                    c[2],
+                    c[3],
+                    u32::from_ne_bytes([c[4], c[5], c[6], c[7]]),
+                )
+            })
+            .collect();
+        let mut pc = 0usize;
+        let mut acc = 0u32;
+        loop {
+            let (code, jt, jf, k) = insns[pc];
+            match code {
+                BPF_LD_W_ABS => {
+                    acc = match k {
+                        OFF_NR => nr,
+                        OFF_ARCH => arch,
+                        OFF_ARG0_LO => arg0_lo,
+                        other => panic!("unexpected load offset {other}"),
+                    };
+                    pc += 1;
+                }
+                BPF_JEQ_K => pc += 1 + if acc == k { jt as usize } else { jf as usize },
+                BPF_JGE_K => pc += 1 + if acc >= k { jt as usize } else { jf as usize },
+                BPF_JSET_K => {
+                    pc += 1 + if (acc & k) != 0 {
+                        jt as usize
+                    } else {
+                        jf as usize
+                    }
+                }
+                BPF_RET_K => return k,
+                other => panic!("unexpected opcode {other:#x}"),
+            }
         }
-        c.output().unwrap()
     }
 
     #[test]
+    fn bpf_policy_x86_64() {
+        let prog = filter_for_arch(ARCH_X86_64);
+        let deny = SECCOMP_RET_ERRNO | EPERM;
+        let nosys = SECCOMP_RET_ERRNO | ENOSYS;
+        // Foreign architectures (i386, aarch64) denied.
+        assert_eq!(eval_bpf(&prog, 0x4000_0003, 1, 0), deny);
+        assert_eq!(eval_bpf(&prog, ARCH_AARCH64.audit, 63, 0), deny);
+        // x32 ABI bit denied.
+        assert_eq!(eval_bpf(&prog, ARCH_X86_64.audit, 0x4000_0000 | 1, 0), deny);
+        // fork, vfork denied; clone3 -> ENOSYS.
+        assert_eq!(eval_bpf(&prog, ARCH_X86_64.audit, 57, 0), deny);
+        assert_eq!(eval_bpf(&prog, ARCH_X86_64.audit, 58, 0), deny);
+        assert_eq!(eval_bpf(&prog, ARCH_X86_64.audit, 435, 0), nosys);
+        // clone without CLONE_THREAD denied; with CLONE_THREAD allowed.
+        assert_eq!(eval_bpf(&prog, ARCH_X86_64.audit, 56, 0), deny);
+        assert_eq!(eval_bpf(&prog, ARCH_X86_64.audit, 56, 17), deny); // SIGCHLD
+        assert_eq!(
+            eval_bpf(&prog, ARCH_X86_64.audit, 56, CLONE_THREAD | 0x0000_0100),
+            SECCOMP_RET_ALLOW
+        );
+        // Normal syscalls (execve=59, arch_prctl=158, ioctl=16) allowed.
+        for nr in [0, 16, 59, 158] {
+            assert_eq!(eval_bpf(&prog, ARCH_X86_64.audit, nr, 0), SECCOMP_RET_ALLOW);
+        }
+    }
+
+    #[test]
+    fn bpf_policy_aarch64() {
+        let prog = filter_for_arch(ARCH_AARCH64);
+        let deny = SECCOMP_RET_ERRNO | EPERM;
+        let nosys = SECCOMP_RET_ERRNO | ENOSYS;
+        assert_eq!(eval_bpf(&prog, ARCH_X86_64.audit, 0, 0), deny);
+        assert_eq!(eval_bpf(&prog, ARCH_AARCH64.audit, 435, 0), nosys);
+        assert_eq!(eval_bpf(&prog, ARCH_AARCH64.audit, 220, 0), deny);
+        assert_eq!(
+            eval_bpf(&prog, ARCH_AARCH64.audit, 220, CLONE_THREAD),
+            SECCOMP_RET_ALLOW
+        );
+        for nr in [29, 63, 221] {
+            assert_eq!(
+                eval_bpf(&prog, ARCH_AARCH64.audit, nr, 0),
+                SECCOMP_RET_ALLOW
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn filter_blocks_processes_but_not_threads() {
+        use std::os::unix::process::CommandExt;
+        use std::process::Command;
+
         if ARCH.is_none() {
             return;
         }
+        let run_filtered = |script: &str| -> std::process::Output {
+            let prog = no_new_processes_filter().expect("supported arch");
+            let mut c = Command::new("/bin/sh");
+            c.args(["-c", script]);
+            unsafe {
+                c.pre_exec(move || install(&prog));
+            }
+            c.output().unwrap()
+        };
         // A single exec is fine (no new process).
         let o = run_filtered("exec /bin/echo single-exec-ok");
-        assert!(String::from_utf8_lossy(&o.stdout).contains("single-exec-ok"), "{o:?}");
+        assert!(
+            String::from_utf8_lossy(&o.stdout).contains("single-exec-ok"),
+            "{o:?}"
+        );
         // The shell must fork to run a command and then continue: blocked.
         let o = run_filtered("/bin/echo child; echo parent-continued");
         let out = String::from_utf8_lossy(&o.stdout);

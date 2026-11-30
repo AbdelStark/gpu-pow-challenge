@@ -17,14 +17,21 @@ fn tmpdir(tag: &str) -> PathBuf {
 }
 
 fn have_bwrap() -> bool {
-    Command::new("bwrap").args(["--ro-bind", "/", "/", "true"]).output().map(|o| o.status.success()).unwrap_or(false)
+    Command::new("bwrap")
+        .args(["--ro-bind", "/", "/", "true"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
 }
 
 /// Copy of the adversarial solver with its mode slot patched.
 fn evil(mode: &str, dir: &Path) -> PathBuf {
     let mut bin = std::fs::read(EVIL).unwrap();
     let marker = b"EVILMODE:honest";
-    let pos = bin.windows(marker.len()).position(|w| w == marker).expect("mode slot");
+    let pos = bin
+        .windows(marker.len())
+        .position(|w| w == marker)
+        .expect("mode slot");
     let mut slot = [0u8; 48];
     let s = format!("EVILMODE:{mode}");
     slot[..s.len()].copy_from_slice(s.as_bytes());
@@ -33,6 +40,20 @@ fn evil(mode: &str, dir: &Path) -> PathBuf {
     std::fs::write(&p, bin).unwrap();
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        // Patching bytes invalidates the Mach-O ad-hoc signature required on Apple Silicon.
+        let out = Command::new("codesign")
+            .args(["--force", "--sign", "-", p.to_str().unwrap()])
+            .output()
+            .expect("codesign patched evil solver");
+        assert!(
+            out.status.success(),
+            "codesign failed for {}: {}",
+            p.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
     p
 }
 
@@ -52,19 +73,41 @@ fn leaderboard(dir: &Path, patch: &[(&str, Value)]) -> PathBuf {
     p
 }
 
-fn bench(dir: &Path, lb: &Path, solver: &Path) -> (bool, String) {
-    bench_env(dir, lb, solver, &[])
-}
-
-fn bench_env(dir: &Path, lb: &Path, solver: &Path, env: &[(&str, &str)]) -> (bool, String) {
+fn bench_args(
+    dir: &Path,
+    lb: &Path,
+    solver: &Path,
+    extra: &[&str],
+    env: &[(&str, &str)],
+) -> (bool, String) {
     let out = Command::new(BENCH)
-        .args(["--leaderboard", lb.to_str().unwrap(), "--solver", solver.to_str().unwrap(), "--out-dir", dir.to_str().unwrap()])
+        .args([
+            "--leaderboard",
+            lb.to_str().unwrap(),
+            "--solver",
+            solver.to_str().unwrap(),
+            "--out-dir",
+            dir.to_str().unwrap(),
+        ])
+        .args(extra)
         .env("TPOW_EVIL_TARGET", "secret-harness-env")
         .envs(env.iter().copied())
         .output()
         .unwrap();
-    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     (out.status.success(), text)
+}
+
+fn bench(dir: &Path, lb: &Path, solver: &Path) -> (bool, String) {
+    bench_args(dir, lb, solver, &[], &[])
+}
+
+fn bench_env(dir: &Path, lb: &Path, solver: &Path, env: &[(&str, &str)]) -> (bool, String) {
+    bench_args(dir, lb, solver, &[], env)
 }
 
 #[test]
@@ -72,13 +115,17 @@ fn honest_cpu_solver_scores() {
     let d = tmpdir("honest");
     let (ok, text) = bench(&d, &leaderboard(&d, &[]), Path::new(CPU_SOLVER));
     assert!(ok, "{text}");
-    let score: Value = serde_json::from_str(&std::fs::read_to_string(d.join("score.json")).unwrap()).unwrap();
+    let score: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("score.json")).unwrap()).unwrap();
     assert!(score["score"].as_f64().unwrap() > 0.0);
     assert_eq!(score["metrics"]["audit_failures"], 0);
     assert_eq!(score["metrics"]["official"], false);
-    let run: Value = serde_json::from_str(&std::fs::read_to_string(d.join("run.json")).unwrap()).unwrap();
+    let run: Value =
+        serde_json::from_str(&std::fs::read_to_string(d.join("run.json")).unwrap()).unwrap();
     assert_eq!(run["status"], "OK");
-    assert!(std::fs::read_to_string(d.join("results.tsv")).unwrap().contains("\tOK\t"));
+    assert!(std::fs::read_to_string(d.join("results.tsv"))
+        .unwrap()
+        .contains("\tOK\t"));
 }
 
 #[test]
@@ -86,7 +133,10 @@ fn faking_five_percent_is_caught() {
     let d = tmpdir("fake5");
     let (ok, text) = bench(&d, &leaderboard(&d, &[]), &evil("fake5", &d));
     assert!(!ok);
-    assert!(text.contains("conformance mismatch") || text.contains("audit failed"), "{text}");
+    assert!(
+        text.contains("conformance mismatch") || text.contains("audit failed"),
+        "{text}"
+    );
     assert!(!d.join("score.json").exists());
 }
 
@@ -127,7 +177,13 @@ fn run_hang_times_out() {
 #[test]
 fn cpu_budget_is_enforced() {
     let d = tmpdir("cpuhog");
-    let lb = leaderboard(&d, &[("cpu_budget_cores", Value::from(0.25)), ("units_per_trial", 200.into())]);
+    let lb = leaderboard(
+        &d,
+        &[
+            ("cpu_budget_cores", Value::from(0.25)),
+            ("units_per_trial", 200.into()),
+        ],
+    );
     let (ok, text) = bench(&d, &lb, &evil("cpu-hog", &d));
     assert!(!ok);
     assert!(text.contains("CPU cores on average"), "{text}");
@@ -159,13 +215,19 @@ fn exiting_right_after_output_is_rejected() {
 /// H1: CPU work hidden in auto-reaped child processes is invisible to /proc
 /// accounting, so workers may not create processes at all (threads are fine).
 /// Holds with and without bubblewrap (the harness installs the filter itself).
+/// Linux-only (seccomp does not exist on macOS; BPF policy itself is tested
+/// cross-platform in `src/harness/seccomp.rs`).
+#[cfg(target_os = "linux")]
 #[test]
 fn child_processes_are_blocked() {
     let d = tmpdir("reaphide");
     let (ok, text) = bench(&d, &leaderboard(&d, &[]), &evil("reap-hide", &d));
     assert!(ok, "threads must keep working under the filter: {text}");
     assert!(text.contains("fork blocked"), "{text}");
-    assert!(!text.contains("hidden CPU children"), "a worker created processes: {text}");
+    assert!(
+        !text.contains("hidden CPU children"),
+        "a worker created processes: {text}"
+    );
 }
 
 /// S2: timed trials use a random first unit; a solver that assumes 0 is caught.
@@ -181,9 +243,17 @@ fn solver_ignoring_first_unit_fails_audit() {
 #[test]
 fn quiet_mode_drops_worker_stderr() {
     let d = tmpdir("quiet");
-    let (ok, text) = bench_env(&d, &leaderboard(&d, &[]), &evil("reap-hide", &d), &[("TPOW_QUIET_WORKER", "1")]);
+    let (ok, text) = bench_env(
+        &d,
+        &leaderboard(&d, &[]),
+        &evil("noisy", &d),
+        &[("TPOW_QUIET_WORKER", "1")],
+    );
     assert!(ok, "{text}");
-    assert!(!text.contains("fork blocked"), "worker stderr leaked: {text}");
+    assert!(
+        !text.contains("NOISY-STDERR-CANARY"),
+        "worker stderr leaked: {text}"
+    );
     assert!(text.contains("worker stderr lines dropped"), "{text}");
 }
 
@@ -196,4 +266,277 @@ fn unwritable_output_fails() {
     let (ok, text) = bench(&not_a_dir, &leaderboard(&d, &[]), Path::new(CPU_SOLVER));
     assert!(!ok, "{text}");
     assert!(!text.contains("tpow-bench OK"), "{text}");
+}
+
+// ── Pass 2 hardening regression tests ────────────────────────────────────────
+
+#[test]
+fn trailing_digest_bytes_are_rejected() {
+    let d = tmpdir("extrabytes");
+    let lb = leaderboard(&d, &[("units_per_trial", 200.into())]);
+    let (ok, text) = bench(&d, &lb, &evil("extra-bytes", &d));
+    assert!(!ok, "{text}");
+    assert!(text.contains("trailing bytes"), "{text}");
+    assert!(!d.join("score.json").exists());
+}
+
+#[test]
+fn stderr_flood_without_newlines_is_bounded() {
+    let d = tmpdir("stderrflood");
+    let lb = leaderboard(
+        &d,
+        &[
+            ("units_per_trial", 200.into()),
+            ("measured_trials", 1.into()),
+        ],
+    );
+    let solver = evil("stderr-flood", &d);
+
+    let (ok, text) = bench(&d, &lb, &solver);
+    assert!(ok, "{text}");
+    assert!(
+        text.len() < 128 * 1024,
+        "harness output grew unbounded ({} bytes)",
+        text.len()
+    );
+
+    let d2 = tmpdir("stderrflood-quiet");
+    let (ok2, text2) = bench_env(&d2, &lb, &solver, &[("TPOW_QUIET_WORKER", "1")]);
+    assert!(ok2, "{text2}");
+    assert!(text2.contains("worker stderr lines dropped"), "{text2}");
+}
+
+#[test]
+fn endpoints_are_always_audited_even_with_zero_random_samples() {
+    for mode in ["fake-first", "fake-last"] {
+        let d = tmpdir(mode);
+        let lb = leaderboard(
+            &d,
+            &[
+                ("units_per_trial", 200.into()),
+                ("audit_samples_per_trial", 0.into()),
+            ],
+        );
+        let (ok, text) = bench(&d, &lb, &evil(mode, &d));
+        assert!(!ok, "{mode} escaped audit: {text}");
+        assert!(text.contains("audit failed"), "{text}");
+    }
+}
+
+#[test]
+fn conformance_detecting_cheater_fails_timed_audit() {
+    let d = tmpdir("faketimed");
+    let (ok, text) = bench(&d, &leaderboard(&d, &[]), &evil("fake-timed", &d));
+    assert!(!ok, "{text}");
+    assert!(text.contains("all 16 conformance digests match"), "{text}");
+    assert!(text.contains("audit failed"), "{text}");
+}
+
+#[test]
+fn warmup_cpu_budget_is_enforced() {
+    let d = tmpdir("warmupcpu");
+    let lb = leaderboard(
+        &d,
+        &[
+            ("warmup_trials", 1.into()),
+            ("measured_trials", 1.into()),
+            ("cpu_budget_cores", Value::from(0.25)),
+            ("units_per_trial", 200.into()),
+        ],
+    );
+    let (ok, text) = bench(&d, &lb, &evil("cpu-hog", &d));
+    assert!(!ok, "{text}");
+    assert!(text.contains("trial 0 (warmup)"), "{text}");
+    assert!(text.contains("CPU cores on average"), "{text}");
+}
+
+#[test]
+fn cli_override_validation_and_beacon_handling() {
+    let d = tmpdir("clibeacon");
+    let lb = leaderboard(
+        &d,
+        &[
+            ("units_per_trial", 200.into()),
+            ("measured_trials", 1.into()),
+        ],
+    );
+
+    // Invalid CLI bounds exit nonzero cleanly.
+    let (ok, text) = bench_args(&d, &lb, Path::new(CPU_SOLVER), &["--units", "1"], &[]);
+    assert!(!ok && text.contains("--units must be >= 2"), "{text}");
+    let (ok, text) = bench_args(&d, &lb, Path::new(CPU_SOLVER), &["--trials", "0"], &[]);
+    assert!(!ok && text.contains("--trials must be >= 1"), "{text}");
+
+    // Valid drand beacon is recorded with valid=true.
+    let good_beacon = d.join("good_beacon.json");
+    std::fs::write(
+        &good_beacon,
+        r#"{"round": 12345, "randomness": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+    )
+    .unwrap();
+    let out1 = d.join("out1");
+    let (ok, text) = bench_args(
+        &out1,
+        &lb,
+        Path::new(CPU_SOLVER),
+        &["--beacon", good_beacon.to_str().unwrap(), "--units", "64"],
+        &[],
+    );
+    assert!(ok, "{text}");
+    let run1: Value =
+        serde_json::from_str(&std::fs::read_to_string(out1.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run1["beacon"]["valid"], true);
+    assert_eq!(run1["beacon"]["round"], 12345);
+    assert_eq!(run1["overrides"], true);
+    assert!(std::fs::read_to_string(out1.join("results.tsv"))
+        .unwrap()
+        .contains("\t64\t"));
+
+    // Corrupt beacon warns and sets valid=false.
+    let bad_beacon = d.join("bad_beacon.json");
+    std::fs::write(&bad_beacon, r#"{"round": 0, "randomness": "not-hex"}"#).unwrap();
+    let out2 = d.join("out2");
+    let (ok, text) = bench_args(
+        &out2,
+        &lb,
+        Path::new(CPU_SOLVER),
+        &["--beacon", bad_beacon.to_str().unwrap(), "--units", "32"],
+        &[],
+    );
+    assert!(ok, "{text}");
+    let run2: Value =
+        serde_json::from_str(&std::fs::read_to_string(out2.join("run.json")).unwrap()).unwrap();
+    assert_eq!(run2["beacon"]["valid"], false);
+}
+
+#[test]
+fn worker_main_cpp_protocol_and_bounds() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let cxx = ["c++", "g++", "clang++"].into_iter().find(|c| {
+        Command::new(c)
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    });
+    let Some(cxx) = cxx else {
+        eprintln!("skipping: no C++ compiler available");
+        return;
+    };
+
+    let d = tmpdir("workermain");
+    let stub = d.join("stub.cpp");
+    std::fs::write(
+        &stub,
+        r#"
+#include "tpow_solver.h"
+#include <cstdint>
+#include <cstring>
+extern "C" int tpow_init(const tpow_params_t*) { return 0; }
+extern "C" int tpow_run(const uint8_t*, uint64_t first, uint64_t n, tpow_emit_fn emit, void* ctx) {
+    if (first == 999999) {
+        // Trigger uint64_t overflow check in emit().
+        uint8_t dummy[16] = {0};
+        return emit(ctx, dummy, UINT64_MAX);
+    }
+    uint8_t dig[16];
+    for (uint64_t i = 0; i < n; ++i) {
+        std::memset(dig, static_cast<int>((first + i) & 0xff), 16);
+        if (emit(ctx, dig, 1) != 0) return -1;
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+
+    let worker_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("worker");
+    let bin = d.join("worker_test");
+    let compile = Command::new(cxx)
+        .args([
+            "-O2",
+            "-std=c++17",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            "-I",
+            worker_dir.to_str().unwrap(),
+            worker_dir.join("main.cpp").to_str().unwrap(),
+            stub.to_str().unwrap(),
+            "-o",
+            bin.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "worker/main.cpp compile failed:\n{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+
+    let run_stdin = |input: &str| -> std::process::Output {
+        let mut child = Command::new(&bin)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(input.as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    };
+
+    let seed = "00".repeat(32);
+    let ok_params = "PARAMS d=4096 L=4 e=64 h=32 m=16\n";
+
+    // Valid boundary: [2^59 - 2, 2^59) succeeds and writes READY + 32 bytes.
+    let last_two = (1u64 << 59) - 2;
+    let out = run_stdin(&format!("{ok_params}RUN {seed} {last_two} 2\n"));
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(out.stdout.len(), "READY tpow-v1\n".len() + 32);
+    assert!(out.stdout.starts_with(b"READY tpow-v1\n"));
+
+    // Invalid PARAMS (division-by-zero m=0, e=0, S3 d=131072, duplicate keys) must exit cleanly (not crash).
+    for bad in [
+        "PARAMS d=4096 L=4 e=64 h=32 m=0\n",
+        "PARAMS d=4096 L=4 e=0 h=32 m=16\n",
+        "PARAMS d=131072 L=4 e=64 h=32 m=16\n",
+        "PARAMS d=4096 d=4096 L=4 e=64 h=32 m=16\n",
+        "PARAMS d=4096 L=4 e=64 h=32 m=16 extra=1\n",
+    ] {
+        let out = run_stdin(bad);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected clean exit 1 for {bad:?}, got {out:?}"
+        );
+    }
+
+    // Invalid RUN lines: negative wraparound, trailing junk, outside u < 2^59 domain, emit overflow.
+    let limit = 1u64 << 59;
+    for bad_run in [
+        format!("{ok_params}RUN {seed} 0 -1\n"),
+        format!("{ok_params}RUN {seed} -1 1\n"),
+        format!("{ok_params}RUN {seed} 0 1 trailing\n"),
+        format!("{ok_params}RUN {seed} {} 2\n", limit - 1),
+        format!("{ok_params}RUN {seed} {limit} 1\n"),
+        format!("{ok_params}RUN {seed} 999999 1\n"),
+    ] {
+        let out = run_stdin(&bad_run);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected clean exit 1 for {bad_run:?}, got {out:?}"
+        );
+    }
 }

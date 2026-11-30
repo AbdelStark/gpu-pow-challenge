@@ -18,7 +18,8 @@ fn kat_seed() -> [u8; 32] {
 }
 
 fn params_arg(s: &str) -> Params {
-    Params::by_name(s).unwrap_or_else(|| die(&format!("unknown params {s:?} (tpow-v1 | tpow-tiny)")))
+    Params::by_name(s)
+        .unwrap_or_else(|| die(&format!("unknown params {s:?} (tpow-v1 | tpow-tiny)")))
 }
 
 fn die(msg: &str) -> ! {
@@ -100,7 +101,11 @@ fn main() {
             let seed = seed_from_hex(&args[2]).unwrap_or_else(|e| die(&e));
             let first: u64 = args[3].parse().unwrap_or_else(|_| die("bad first"));
             let n: u64 = args[4].parse().unwrap_or_else(|_| die("bad n"));
-            let units: Vec<u64> = (first..first + n).collect();
+            let limit = p.unit_limit();
+            if (first as u128) + (n as u128) > (limit as u128) || (n == 0 && first >= limit) {
+                die(&format!("unit range [{first}, {first} + {n}) outside domain u < {limit}"));
+            }
+            let units: Vec<u64> = (0..n).map(|i| first + i).collect();
             for d in Model::generate(p, seed).unit_digests(&units) {
                 println!("{}", to_hex(&d));
             }
@@ -108,6 +113,12 @@ fn main() {
         Some("bench") if args.len() == 3 => {
             let p = params_arg(&args[1]);
             let n: u64 = args[2].parse().unwrap_or_else(|_| die("bad n"));
+            if n == 0 {
+                die("n must be >= 1");
+            }
+            if n > p.unit_limit() {
+                die(&format!("n ({n}) exceeds unit domain limit ({})", p.unit_limit()));
+            }
             let t = Instant::now();
             let model = Model::generate(p, kat_seed());
             let tg = t.elapsed().as_secs_f64();

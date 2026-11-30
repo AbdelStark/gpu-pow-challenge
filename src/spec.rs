@@ -55,9 +55,21 @@ pub struct Params {
 
 impl Params {
     /// The ranked function, `tpow-v1`.
-    pub const V1: Params = Params { d: 4096, hidden_layers: 4, e: 64, h: 32, m: 16 };
+    pub const V1: Params = Params {
+        d: 4096,
+        hidden_layers: 4,
+        e: 64,
+        h: 32,
+        m: 16,
+    };
     /// A small instance for tests and CPU-only development. Not ranked.
-    pub const TINY: Params = Params { d: 256, hidden_layers: 2, e: 64, h: 32, m: 4 };
+    pub const TINY: Params = Params {
+        d: 256,
+        hidden_layers: 2,
+        e: 64,
+        h: 32,
+        m: 4,
+    };
 
     pub fn by_name(name: &str) -> Option<Params> {
         match name {
@@ -114,6 +126,7 @@ impl Params {
     /// u64 counter (SPEC.md §5). For tpow-v1 this is 2^59. Beyond it the
     /// counter would wrap and unit `u` would alias unit `u - limit`.
     pub fn unit_limit(&self) -> u64 {
+        assert!(self.m > 0 && self.e >= 32, "invalid params for unit_limit");
         let blocks_per_unit = self.m as u128 * (self.e as u128 / 32);
         ((1u128 << 64) / blocks_per_unit).min(u64::MAX as u128) as u64
     }
@@ -136,20 +149,22 @@ impl Params {
         if self.d == 0 || self.e == 0 || self.h == 0 || self.m == 0 {
             return Err("all dimensions must be positive".into());
         }
-        if self.e % 32 != 0 {
+        if !self.e.is_multiple_of(32) {
             return Err("e must be a multiple of 32 (rows start on PRG block boundaries)".into());
         }
-        if self.d % 64 != 0 || self.e % 64 != 0 {
+        if !self.d.is_multiple_of(64) || !self.e.is_multiple_of(64) {
             return Err("d and e must be multiples of 64".into());
         }
-        if self.h % 16 != 0 {
+        if !self.h.is_multiple_of(16) {
             return Err("h must be a multiple of 16".into());
         }
-        // |c| <= in * 128 * 128 must fit in int32 so that int32 accumulation is exact.
-        if self.d > 131_072 {
-            return Err("d too large: int32 accumulation would overflow".into());
+        // |c| <= in * 128 * 128 < 2^31 requires in < 131_072 so signed int32
+        // accumulation is strictly exact without wraparound (SPEC.md §5).
+        if self.d >= 131_072 || self.e >= 131_072 {
+            return Err("d and e must be < 131072 so int32 accumulation cannot overflow".into());
         }
-        if self.num_layers() > 0x00FF_FFFF {
+        // Total layers = hidden_layers + 2 must fit in the 24-bit layer field of stream IDs.
+        if self.hidden_layers > 0x00FF_FFFD {
             return Err("too many layers".into());
         }
         Ok(())
@@ -165,7 +180,10 @@ mod tests {
         let p = Params::V1;
         p.validate().unwrap();
         assert_eq!(p.num_layers(), 6);
-        assert_eq!(p.ops_per_row(), 2 * (4096 * 64 + 4 * 4096 * 4096 + 32 * 4096));
+        assert_eq!(
+            p.ops_per_row(),
+            2 * (4096 * 64 + 4 * 4096 * 4096 + 32 * 4096)
+        );
         assert_eq!(p.ops_per_row(), 135_004_160);
         assert_eq!(p.ops_per_unit(), 2_160_066_560);
         assert_eq!(p.weight_bytes(), 4096 * 64 + 4 * 4096 * 4096 + 32 * 4096);
@@ -180,10 +198,44 @@ mod tests {
         // 1 * 0x9E3779B1 >> 24 = 0x9E -> -98
         assert_eq!(q(1, 0), 0x9Eu8 as i8);
         assert_eq!(q(0, 1), q(1, 0));
-        assert_eq!(q(-1, 0), ((0xFFFF_FFFFu32.wrapping_mul(Q_MUL)) >> 24) as u8 as i8);
+        assert_eq!(
+            q(-1, 0),
+            ((0xFFFF_FFFFu32.wrapping_mul(Q_MUL)) >> 24) as u8 as i8
+        );
         // Every bit of the accumulator matters: flipping bit 0 of c changes the output.
         for c in [12345i32, -777, 1 << 20] {
             assert_ne!(q(c, 99), q(c ^ 1, 99));
         }
+    }
+
+    #[test]
+    fn validate_enforces_exact_int32_and_layer_bounds() {
+        let base = Params::TINY;
+        assert!(Params { d: 131_072, ..base }.validate().is_err());
+        assert!(Params { e: 131_072, ..base }.validate().is_err());
+        assert!(Params { d: 131_008, ..base }.validate().is_ok());
+        assert!(Params { e: 131_008, ..base }.validate().is_ok());
+        assert!(Params {
+            hidden_layers: u32::MAX,
+            ..base
+        }
+        .validate()
+        .is_err());
+        assert!(Params {
+            hidden_layers: 0x00FF_FFFE,
+            ..base
+        }
+        .validate()
+        .is_err());
+        assert!(Params {
+            hidden_layers: 0x00FF_FFFD,
+            ..base
+        }
+        .validate()
+        .is_ok());
+        assert!(Params { d: 0, ..base }.validate().is_err());
+        assert!(Params { m: 0, ..base }.validate().is_err());
+        assert!(Params { h: 8, ..base }.validate().is_err());
+        assert!(Params { e: 32, ..base }.validate().is_err());
     }
 }

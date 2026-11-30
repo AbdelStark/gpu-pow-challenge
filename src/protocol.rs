@@ -13,7 +13,10 @@ use crate::spec::Params;
 pub const READY_LINE: &str = "READY tpow-v1";
 
 pub fn params_line(p: &Params) -> String {
-    format!("PARAMS d={} L={} e={} h={} m={}\n", p.d, p.hidden_layers, p.e, p.h, p.m)
+    format!(
+        "PARAMS d={} L={} e={} h={} m={}\n",
+        p.d, p.hidden_layers, p.e, p.h, p.m
+    )
 }
 
 pub fn parse_params_line(line: &str) -> Result<Params, String> {
@@ -23,15 +26,20 @@ pub fn parse_params_line(line: &str) -> Result<Params, String> {
     }
     let (mut d, mut l, mut e, mut h, mut m) = (None, None, None, None, None);
     for kv in it {
-        let (k, v) = kv.split_once('=').ok_or_else(|| format!("bad field {kv:?}"))?;
+        let (k, v) = kv
+            .split_once('=')
+            .ok_or_else(|| format!("bad field {kv:?}"))?;
         let v: u32 = v.parse().map_err(|_| format!("bad value in {kv:?}"))?;
-        match k {
-            "d" => d = Some(v),
-            "L" => l = Some(v),
-            "e" => e = Some(v),
-            "h" => h = Some(v),
-            "m" => m = Some(v),
+        let slot = match k {
+            "d" => &mut d,
+            "L" => &mut l,
+            "e" => &mut e,
+            "h" => &mut h,
+            "m" => &mut m,
             _ => return Err(format!("unknown field {k:?}")),
+        };
+        if slot.replace(v).is_some() {
+            return Err(format!("duplicate field {k:?}"));
         }
     }
     let p = Params {
@@ -46,7 +54,12 @@ pub fn parse_params_line(line: &str) -> Result<Params, String> {
 }
 
 pub fn run_line(seed: &[u8; 32], first_unit: u64, n_units: u64) -> String {
-    format!("RUN {} {} {}\n", crate::hexutil::to_hex(seed), first_unit, n_units)
+    format!(
+        "RUN {} {} {}\n",
+        crate::hexutil::to_hex(seed),
+        first_unit,
+        n_units
+    )
 }
 
 pub fn parse_run_line(line: &str) -> Result<([u8; 32], u64, u64), String> {
@@ -69,5 +82,16 @@ mod tests {
         assert_eq!(parse_params_line(&params_line(&p)).unwrap(), p);
         let s = [0xabu8; 32];
         assert_eq!(parse_run_line(&run_line(&s, 5, 9)).unwrap(), (s, 5, 9));
+    }
+
+    #[test]
+    fn rejects_malformed_lines() {
+        assert!(parse_params_line("PARAMS d=256 d=256 L=2 e=64 h=32 m=4").is_err());
+        assert!(parse_params_line("PARAMS d=256 L=2 e=64 h=32").is_err());
+        assert!(parse_params_line("PARAMS d=256 L=2 e=64 h=32 m=4 x=1").is_err());
+        assert!(parse_params_line("PARAMS d=131072 L=2 e=64 h=32 m=4").is_err());
+        assert!(parse_run_line("RUN abcd 0 1").is_err());
+        assert!(parse_run_line(&format!("RUN {} -1 1", "00".repeat(32))).is_err());
+        assert!(parse_run_line(&format!("RUN {} 0 1 extra", "00".repeat(32))).is_err());
     }
 }

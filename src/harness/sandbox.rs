@@ -26,7 +26,9 @@ pub struct SandboxSpec<'a> {
 /// toolchain runtime and the NVIDIA user-space driver live under these. Paths
 /// that are symlinks on the host (merged-/usr distros) are recreated as
 /// symlinks. Nothing else of the host filesystem is visible.
-const SYSTEM_RO: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/sys"];
+const SYSTEM_RO: &[&str] = &[
+    "/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/sys",
+];
 /// Individual /etc entries the dynamic loader and libc need.
 const ETC_RO: &[&str] = &[
     "/etc/ld.so.cache",
@@ -39,8 +41,31 @@ const ETC_RO: &[&str] = &[
 
 pub fn bwrap_path() -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|p| {
-        std::env::split_paths(&p).map(|d| d.join("bwrap")).find(|c| c.is_file())
+        std::env::split_paths(&p)
+            .map(|d| d.join("bwrap"))
+            .find(|c| c.is_file())
     })
+}
+
+/// Size caps (in decimal bytes, as required by `bwrap --size BYTES`) for
+/// private tmpfs mounts. Large enough for CUDA/cuBLASLt runtime metadata, small
+/// enough to stop a worker filling 50% of host RAM via `/dev/shm` or `/tmp`.
+const TMP_TMPFS_BYTES: &str = "1073741824"; // 1 GiB
+const SHM_TMPFS_BYTES: &str = "1073741824"; // 1 GiB
+const RUN_TMPFS_BYTES: &str = "67108864"; // 64 MiB
+
+/// Verify that `/dev/nvidia<minor>` exists on the host before launching a
+/// sandboxed GPU worker (fail closed on misconfigured `TPOW_GPU_MINOR`).
+pub fn validate_gpu_node(minor: u32) -> Result<(), String> {
+    let p = PathBuf::from(format!("/dev/nvidia{minor}"));
+    if p.exists() {
+        Ok(())
+    } else {
+        Err(format!(
+            "selected GPU device node {} does not exist",
+            p.display()
+        ))
+    }
 }
 
 fn nvidia_nodes(minor: Option<u32>) -> Vec<PathBuf> {
@@ -49,48 +74,58 @@ fn nvidia_nodes(minor: Option<u32>) -> Vec<PathBuf> {
         .map(PathBuf::from)
         .filter(|p| p.exists())
         .collect();
-    match minor {
-        Some(m) => {
-            let p = PathBuf::from(format!("/dev/nvidia{m}"));
-            if p.exists() {
-                v.push(p);
-            }
+    // Fail closed: without a known minor no GPU node is exposed (binding
+    // every /dev/nvidia<N> would hand the worker all GPUs of the host,
+    // since CUDA_VISIBLE_DEVICES is only advisory). tpow-bench refuses to
+    // start in that case; see docs/SECURITY-REVIEW.md H5.
+    if let Some(m) = minor {
+        let p = PathBuf::from(format!("/dev/nvidia{m}"));
+        if p.exists() {
+            v.push(p);
         }
-        // Fail closed: without a known minor no GPU node is exposed (binding
-        // every /dev/nvidia<N> would hand the worker all GPUs of the host,
-        // since CUDA_VISIBLE_DEVICES is only advisory). tpow-bench refuses to
-        // start in that case; see docs/SECURITY-REVIEW.md H5.
-        None => {}
     }
     v
 }
 
 fn env_paths(var: &str) -> Vec<String> {
-    std::env::var(var)
-        .unwrap_or_default()
-        .split(':')
-        .filter(|s| s.starts_with('/'))
-        .map(String::from)
-        .collect()
+    let Ok(val) = std::env::var(var) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for s in val.split(':').filter(|s| !s.is_empty()) {
+        if s.starts_with('/') {
+            out.push(s.to_string());
+        } else {
+            eprintln!(
+                "warning: ignoring relative path {s:?} in {var} (sandbox requires absolute paths)"
+            );
+        }
+    }
+    out
 }
 
 /// Read-only binds: the system allow-list, the worker's LD_LIBRARY_PATH dirs
 /// (e.g. a CUDA install under /opt), and operator extras (`TPOW_SANDBOX_RO`,
 /// colon separated, for driver libraries in unusual places).
 fn ro_paths() -> Vec<String> {
-    let mut v: Vec<String> = SYSTEM_RO.iter().chain(ETC_RO).map(|s| s.to_string()).collect();
+    let mut v: Vec<String> = SYSTEM_RO
+        .iter()
+        .chain(ETC_RO)
+        .map(|s| s.to_string())
+        .collect();
     v.extend(env_paths("TPOW_WORKER_LD_LIBRARY_PATH"));
     v.extend(env_paths("TPOW_SANDBOX_RO"));
     v
 }
 
-/// Paths inside the allow-list to mask with an empty tmpfs (`TPOW_SANDBOX_HIDE`,
-/// colon separated, e.g. a secrets directory under /usr/local). Paths outside
-/// the allow-list are invisible anyway.
-fn hidden_dirs(bound: &[String]) -> Vec<String> {
-    env_paths("TPOW_SANDBOX_HIDE")
-        .into_iter()
+/// Paths inside the allow-list to mask (`TPOW_SANDBOX_HIDE`, colon separated,
+/// e.g. a secrets directory or file under `/usr/local`). Paths outside the
+/// allow-list are invisible anyway.
+fn hidden_paths(bound: &[String], extra_hide: &[String]) -> Vec<String> {
+    extra_hide
+        .iter()
         .filter(|h| bound.iter().any(|b| Path::new(h).starts_with(b)))
+        .cloned()
         .collect()
 }
 
@@ -115,6 +150,10 @@ fn base_env(scratch: &Path, gpu_uuid: Option<&str>) -> Vec<(String, String)> {
 
 /// Sandboxed command (bwrap).
 pub fn bwrap_command(bwrap: &Path, spec: &SandboxSpec) -> Command {
+    bwrap_command_with_hide(bwrap, spec, &env_paths("TPOW_SANDBOX_HIDE"))
+}
+
+fn bwrap_command_with_hide(bwrap: &Path, spec: &SandboxSpec, hide_list: &[String]) -> Command {
     let mut c = Command::new(bwrap);
     let scratch = spec.scratch.display().to_string();
     // The new root is an empty tmpfs; only allow-listed host paths appear.
@@ -142,10 +181,26 @@ pub fn bwrap_command(bwrap: &Path, spec: &SandboxSpec) -> Command {
             c.args(["--dev-bind", &s, &s]);
         }
     }
-    c.args(["--tmpfs", "/tmp", "--tmpfs", "/dev/shm", "--tmpfs", "/run"]);
-    for hidden in hidden_dirs(&bound) {
-        if Path::new(&hidden).is_dir() {
-            c.args(["--tmpfs", &hidden]);
+    c.args([
+        "--size",
+        TMP_TMPFS_BYTES,
+        "--tmpfs",
+        "/tmp",
+        "--size",
+        SHM_TMPFS_BYTES,
+        "--tmpfs",
+        "/dev/shm",
+        "--size",
+        RUN_TMPFS_BYTES,
+        "--tmpfs",
+        "/run",
+    ]);
+    for hidden in hidden_paths(&bound, hide_list) {
+        let hp = Path::new(&hidden);
+        if hp.is_dir() {
+            c.args(["--size", RUN_TMPFS_BYTES, "--tmpfs", &hidden]);
+        } else if hp.is_file() {
+            c.args(["--ro-bind", "/dev/null", &hidden]);
         }
     }
     // The solver binary is copied into the scratch dir before launch.
@@ -153,11 +208,23 @@ pub fn bwrap_command(bwrap: &Path, spec: &SandboxSpec) -> Command {
     // The new root is bwrap's tmpfs: make it read-only once every mount point
     // exists (scratch, /tmp, /dev/shm and /run stay writable mounts of their own).
     c.args(["--remount-ro", "/", "--chdir", &scratch]);
-    c.args(["--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-pid", "--unshare-cgroup-try"]);
+    c.args([
+        "--unshare-net",
+        "--unshare-ipc",
+        "--unshare-uts",
+        "--unshare-pid",
+        "--unshare-cgroup-try",
+    ]);
     if spec.user_namespace {
         c.args(["--unshare-user", "--uid", "65534", "--gid", "65534"]);
     }
-    c.args(["--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv"]);
+    c.args([
+        "--cap-drop",
+        "ALL",
+        "--new-session",
+        "--die-with-parent",
+        "--clearenv",
+    ]);
     if let Some(fd) = spec.seccomp_fd {
         c.args(["--seccomp", &fd.to_string()]);
     }
@@ -176,4 +243,90 @@ pub fn plain_command(spec: &SandboxSpec) -> Command {
         c.env(k, v);
     }
     c
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bwrap_argv_enforces_allowlist_tmpfs_caps_and_isolation() {
+        let scratch = Path::new("/tmp/tpow-worker-test");
+        let solver = Path::new("/tmp/tpow-worker-test/solver");
+        let spec = SandboxSpec {
+            solver,
+            scratch,
+            gpu_uuid: Some("GPU-test-uuid"),
+            gpu_minor: None,
+            user_namespace: true,
+            seccomp_fd: Some(7),
+        };
+        let cmd = bwrap_command_with_hide(Path::new("/usr/bin/bwrap"), &spec, &[]);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        // Must never bind the host root.
+        for w in args.windows(3) {
+            assert_ne!(w, ["--ro-bind", "/", "/"]);
+        }
+        // Bounded tmpfs mounts for /tmp, /dev/shm, /run.
+        assert!(args
+            .windows(4)
+            .any(|w| w == ["--size", TMP_TMPFS_BYTES, "--tmpfs", "/tmp"]));
+        assert!(args
+            .windows(4)
+            .any(|w| w == ["--size", SHM_TMPFS_BYTES, "--tmpfs", "/dev/shm"]));
+        assert!(args
+            .windows(4)
+            .any(|w| w == ["--size", RUN_TMPFS_BYTES, "--tmpfs", "/run"]));
+        // Fail closed: no /dev/nvidia<N> bound when minor is None.
+        assert!(!args.iter().any(|a| a.starts_with("/dev/nvidia0")));
+        // Required isolation flags + seccomp fd + remount-ro.
+        for flag in [
+            "--remount-ro",
+            "--unshare-net",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--unshare-pid",
+            "--unshare-user",
+            "--cap-drop",
+            "--new-session",
+            "--die-with-parent",
+            "--clearenv",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "missing {flag} in {args:?}");
+        }
+        assert!(args.windows(2).any(|w| w == ["--seccomp", "7"]));
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--setenv", "CUDA_VISIBLE_DEVICES", "GPU-test-uuid"]));
+        assert_eq!(args.last().unwrap(), "/tmp/tpow-worker-test/solver");
+    }
+
+    #[test]
+    fn hide_masks_both_directories_and_files() {
+        let scratch = Path::new("/tmp/tpow-worker-hide");
+        let solver = Path::new("/tmp/tpow-worker-hide/solver");
+        let spec = SandboxSpec {
+            solver,
+            scratch,
+            gpu_uuid: None,
+            gpu_minor: None,
+            user_namespace: false,
+            seccomp_fd: None,
+        };
+        // /usr/bin exists as a dir and /usr/bin/env exists as a file on both Linux and macOS.
+        let hide = vec!["/usr/bin".to_string(), "/usr/bin/env".to_string()];
+        let cmd = bwrap_command_with_hide(Path::new("/usr/bin/bwrap"), &spec, &hide);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(args.windows(2).any(|w| w == ["--tmpfs", "/usr/bin"]));
+        assert!(args
+            .windows(3)
+            .any(|w| w == ["--ro-bind", "/dev/null", "/usr/bin/env"]));
+    }
 }

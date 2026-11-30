@@ -39,17 +39,23 @@ fn main() {
             eprintln!("cpu-solver: {e}");
             std::process::exit(1)
         });
+        let limit = params.unit_limit();
+        if (first as u128) + (n as u128) > (limit as u128) || (n == 0 && first >= limit) {
+            eprintln!("cpu-solver: unit range [{first}, {first} + {n}) outside domain u < {limit}");
+            std::process::exit(1);
+        }
         let model = Model::generate(params, seed);
         // Stream digests in batches so the harness sees progress.
         const BATCH: u64 = 256;
-        let mut u = first;
-        while u < first + n {
-            let k = BATCH.min(first + n - u);
-            let units: Vec<u64> = (u..u + k).collect();
+        let mut done = 0u64;
+        while done < n {
+            let k = BATCH.min(n - done);
+            let start = first + done;
+            let units: Vec<u64> = (start..start + k).collect();
             for d in model.unit_digests(&units) {
                 out.write_all(&d).unwrap();
             }
-            u += k;
+            done += k;
         }
         out.flush().unwrap();
     }

@@ -43,9 +43,16 @@ pub fn block(seed: &[u8; 32], stream: u32, counter: u64) -> [u8; 32] {
 pub fn fill(seed: &[u8; 32], stream: u32, first_block: u64, out: &mut [u8]) {
     const PAR_CHUNK: usize = 1 << 16; // bytes per rayon task
     if out.len() >= 4 * PAR_CHUNK {
-        out.par_chunks_mut(PAR_CHUNK).enumerate().for_each(|(ci, chunk)| {
-            fill_seq(seed, stream, first_block + (ci * PAR_CHUNK / 32) as u64, chunk)
-        });
+        out.par_chunks_mut(PAR_CHUNK)
+            .enumerate()
+            .for_each(|(ci, chunk)| {
+                fill_seq(
+                    seed,
+                    stream,
+                    first_block + (ci * PAR_CHUNK / 32) as u64,
+                    chunk,
+                )
+            });
     } else {
         fill_seq(seed, stream, first_block, out);
     }

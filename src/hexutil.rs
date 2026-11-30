@@ -12,7 +12,7 @@ pub fn to_hex(bytes: &[u8]) -> String {
 
 pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
     let s = s.trim();
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return Err(format!("odd-length hex string ({} chars)", s.len()));
     }
     fn nib(c: u8) -> Result<u8, String> {
@@ -24,7 +24,9 @@ pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
         }
     }
     s.as_bytes()
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|p| Ok((nib(p[0])? << 4) | nib(p[1])?))
         .collect()
 }
