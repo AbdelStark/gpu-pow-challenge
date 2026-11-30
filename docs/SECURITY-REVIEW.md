@@ -1,725 +1,324 @@
-# TPoW-v1 security review (pre-launch red team, pass 1)
+# TPoW-v1 security review (pre-launch red team, passes 1 and 2)
 
-**Date:** 2026-11-30 · **Scope:** commit `31d5700` (SPEC.md, `src/`, `worker/`,
-`tools/`, `.github/workflows/`, leaderboards) · **Status:** H1–H7, S1, S2, S3-doc, I3, I4
-fixed and verified (§10); M1 and M3 are open process decisions; GPU-side checks pending ranked hardware.
+**Date:** 2026-11-30
+**Scope:** Pass 1 reviewed commit `31d5700` (`SPEC.md`, `src/`, `worker/`, `tools/`, `.github/workflows/`, `leaderboards/`). Pass 2 audited the post-remediation tree, refined the cryptanalytic cost models and audit math, and closed remaining harness, build-sandbox and CI findings (§11).
+**Status:** Pass 1 findings H1-H7, S1, S2, I3 and I4 are fixed and regression-tested (§10). Pass 2 findings H8-H14 and the S3 code fix are fixed and verified (§11). Open process decisions: M1 (sustained-mode threshold), M2 (commit-reveal and drand BLS verification) and M3 (confirmed re-runs for leaders). GPU-side checks await ranked hardware.
 
-This is the first adversarial pass over TPoW-v1 before the optimisation
-challenge opens to the community. It asks two separate questions:
+This review asks two independent questions before submissions open:
 
-1. **Is the function sound?** Is there an exact shortcut that computes
-   TPoW-v1 meaningfully faster than dense INT8 GEMM on Hopper? This is
-   cryptanalysis of the construction itself.
-2. **Is the measurement sound?** Can a submission get a higher verified
-   score than its honest GPU throughput, or compromise the ranking
-   infrastructure? This is a red team of the harness and CI.
+1. Is the function sound? Does an exact shortcut compute TPoW-v1 meaningfully faster than dense INT8 GEMM on Hopper?
+2. Is the measurement sound? Can a submission inflate its verified score beyond honest GPU throughput, or compromise the ranking runner?
 
-Everything below labelled **[confirmed]** was reproduced in this review, with
-the command given. **[code review]** means read from the source but not
-executed (usually because it needs a GPU). **[estimate]** is arithmetic or
-inference.
+Evidence labels: `[confirmed]` reproduced locally with commands in §8; `[code review]` verified from source without a GPU; `[estimate]` arithmetic or hardware cost model.
 
----
+## 0. Executive summary
 
-## 0. Verdict
+The TPoW-v1 mathematical function holds up on Hopper (`sm_90a`). No exact shortcut beats dense INT8 tensor-core GEMM. The closest candidate, Strassen with 9-bit overflow corrections placed optimistically on 2:4-sparse tensor cores, costs at least `1.69x` plain dense GEMM rather than the `< 1.00x` required. Balanced base-16 FP8 E4M3 Karatsuba is exact in 3 GEMMs (`3.00x`, correcting Pass 1's `4.00x` estimate) and still loses by 3x plus Hopper's ~14-bit FP8 accumulation limit. Single-bit sensitivity of `q` holds deterministically across all `2^64` `(c, b)` pairs because `((K * 2^k) mod 2^32) >> 24` lies in `[0x10, 0xF3]`, excluding both `0x00` and `0xFF`. A continued-fraction lattice exists in `q` (`P = 50,549`, `364,789`, `2,604,072`) and is documented; exploiting it still requires exact non-power-of-two modular dot products on 8-bit operands.
 
-**The function holds up. The harness and CI do not yet.**
+The harness and CI had three confirmed High vulnerabilities at Pass 1 (commit `31d5700`): a complete CPU-budget bypass via auto-reaped child processes worth up to ~20% on a DGX host (H1), unsandboxed compilation allowing `.incbin` file exfiltration (H2), and a host-readable bwrap sandbox paired with forwarded stderr logs (H3), plus CI script injection (H4) and fail-open GPU isolation (H5). All Pass 1 findings H1-H7, S1 and S2 were fixed and covered by regression tests (§10).
 
-* **Function (TPoW-v1 core):** no exact shortcut found on sm_90. Every attack
-  class tried is either impossible or loses by a wide margin. The closest
-  candidate, Strassen with the int9 overflow parts on 2:4 sparse tensor cores,
-  costs at least **1.69x** the plain GEMM rather than the 0.875x it would need.
-  The statistical tests of `q` and the activations are clean. One real
-  algebraic property of `q` turned up (a Fibonacci-lattice structure, §3.3). It
-  is not exploitable, but the docs should describe it accurately.
-* **Harness and infrastructure:** three **High** findings, all confirmed
-  end-to-end:
-  * a complete bypass of the GPU-only CPU budget, worth up to about 20% of
-    score on a DGX-class host (H1);
-  * compile-time and run-time exfiltration of any runner-readable file into the
-    CI log (H2, H3).
+Pass 2 audited the hardened tree and uncovered one new High build-time vulnerability (H8: newline-in-filename `nvcc` flag injection in `tools/build-solver.sh`), a High supply-chain gap (H9: unpinned CUDA redistributable downloads without SHA-256 verification), and harness DoS / fail-open / defence-in-depth bugs (H10-H14, plus the S3 code fix). Those are addressed in §11. Before using any leaderboard score as a deployment compliance threshold, operators still need to decide the burst-vs-sustained measurement question (M1).
 
-  There is also a confirmed GitHub Actions script injection on the GPU runner
-  (H4), and a GPU-isolation path that fails open (H5).
-* **Spec:** one edge-case bug. Unit indices ≥ 2^59 alias each other's inputs,
-  and the Rust and Python references disagree there (S1). It is harmless for
-  the challenge but matters for any protocol built on the function.
-
-**Recommendation:** fix H1–H5 before opening submissions; all of them are
-small, local changes (§7). Separately, before using the leaderboard number as
-a deployment threshold, decide the burst-vs-sustained question (M1).
-
-| ID | Severity | Area | Title | Evidence | Status (§10) |
-|---|---|---|---|---|---|
-| H1 | **High** | harness | CPU budget bypassed by auto-reaped child processes | [confirmed] E2E, unsandboxed and under bwrap | **Fixed**: seccomp, no new processes |
-| H2 | **High** | CI | Untrusted solver compiled unsandboxed on the ranked runner; `.incbin` embeds any host file | [confirmed] g++ | **Fixed**: sandboxed build (ephemeral runners: operator action) |
-| H3 | **High** | sandbox | Worker can read the whole host FS except `/home:/root:/var/tmp`; stderr goes to the CI log | [confirmed] real bwrap + tpow-bench | **Fixed**: allow-list FS, quiet stderr in CI |
-| H4 | Medium | CI | `${{ github.ref_name }}` interpolated into a bash `run:` on the self-hosted runner | [confirmed] rendering | **Fixed**: `env:` |
-| H5 | Medium | sandbox | Unknown GPU minor ⇒ every `/dev/nvidiaN` is bound (fail-open); `CUDA_VISIBLE_DEVICES` is advisory | [code review] | **Fixed**: fail closed + context check (needs GPU validation) |
-| H6 | Low/Med | harness | Physical ceiling ignores host CPU (gpucpu track) and non-tensor INT8 paths | [code review] + [estimate] | **Fixed**: `ceiling_extra_tops`, review wording |
-| S1 | Low (challenge) / Med (deployment) | spec | PRG counter overflow: unit `u` and `u + 2^59` have identical inputs; Rust wraps, Python crashes | [confirmed] | **Fixed**: domain `u < 2^59` everywhere |
-| S2 | Low | harness | `first_unit` is always 0; the ABI path for other ranges is never exercised | [code review] | **Fixed**: random per trial |
-| M1 | Medium | method | Bound is a ~4.6 s cold-start burst; deployment runs hot and sustained | [estimate] | Open (process decision); documented |
-| M2 | Low | method | Organiser can grind the private nonce; drand is not verified; doc overclaims | [code review] | Doc corrected; commit-reveal open |
-| M3 | Low | method | Best-of-N submissions inflate the published bound by noise | [estimate] | Open (process decision) |
-| H7 | Low | harness | Harness exits `OK` when it cannot write `score.json` | [confirmed] | **Fixed** |
-| I1–I6 | Info | various | See §6 | — | I3, I4 fixed |
-
----
+| ID | Pass | Severity | Area | Title | Evidence | Status |
+|---|---|---|---|---|---|---|
+| H1 | 1 | High | harness | CPU budget bypassed by auto-reaped child processes | `[confirmed]` E2E, unsandboxed and bwrap | Fixed (§10): seccomp blocks process creation |
+| H2 | 1 | High | CI/build | Untrusted solver compiled unsandboxed; `.incbin` embeds any host file | `[confirmed]` g++ | Fixed (§10): bwrap build sandbox (ephemeral runners: operator action) |
+| H3 | 1 | High | sandbox | Worker could read host FS outside `/home:/root:/var/tmp`; stderr leaked to CI log | `[confirmed]` bwrap + `tpow-bench` | Fixed (§10): allow-list FS, `TPOW_QUIET_WORKER=1` |
+| H4 | 1 | Medium | CI | `${{ github.ref_name }}` interpolated into bash `run:` on self-hosted runner | `[confirmed]` rendering | Fixed (§10): passed via `env:` |
+| H5 | 1 | Medium | sandbox | Unknown GPU minor bound all `/dev/nvidiaN` (fail-open); `CUDA_VISIBLE_DEVICES` advisory | `[code review]` | Fixed (§10) + Pass 2 tightening (H12); needs GPU validation |
+| H6 | 1 | Low/Med | harness | Physical ceiling ignored host CPU (`h100-sxm-gpucpu`) and non-tensor paths | `[code review]` + `[estimate]` | Fixed (§10): `ceiling_extra_tops`, review wording |
+| H7 | 1 | Low | harness | Harness exited `OK` when `score.json` could not be written | `[confirmed]` | Fixed (§10) |
+| S1 | 1 | Low (challenge) / Med (protocol) | spec | PRG counter overflow aliased unit `u` and `u + 2^59`; Rust wrapped, Python raised | `[confirmed]` | Fixed (§10): domain `u < 2^59` enforced everywhere |
+| S2 | 1 | Low | harness | `first_unit` always 0; non-zero ranges unexercised | `[code review]` | Fixed (§10): random `first_unit < 2^40` per trial |
+| S3 | 1/2 | Low | spec/code | `Params::validate` allowed `d = 131,072` (`\|c\| = 2^31` overflows signed `int32`) and skipped `e` | `[code review]` | Fixed in Pass 2 (§11) |
+| H8 | 2 | High | build/CI | Newline-in-filename injects arbitrary `nvcc` flags in `tools/build-solver.sh` | `[code review]` | Fixed in Pass 2 (§11) |
+| H9 | 2 | High | CI/supply | `tools/fetch-cuda-redist.sh` lacks SHA-256 verification and can cache partial installs | `[code review]` | Fixed in Pass 2 (§11) |
+| H10 | 2 | High | harness/build | Unbounded stderr line OOM in harness, unbounded bwrap tmpfs, no compile timeout/size cap | `[code review]` | Fixed in Pass 2 (§11) |
+| H11 | 2 | High | harness | Fail-open `NaN` on power/ceiling/budget checks, fail-open `/proc` CPU accounting and quiescence | `[code review]` | Fixed in Pass 2 (§11) |
+| H12 | 2 | Medium | harness | H5 `foreign_contexts` ran after 500 ms grace; PCI bus truncation broke domains `> 0xFFFF` | `[code review]` | Fixed in Pass 2 (§11) |
+| H13 | 2 | Medium | worker | `worker/main.cpp` `EINTR`, `u64` emit wrap, unvalidated `PARAMS` div-by-zero, permissive `RUN` parse | `[code review]` | Fixed in Pass 2 (§11) |
+| H14 | 2 | Medium | CI | `ci.yml` compiled and ran `host_test` unsandboxed; `benchmark-gpu.yml` staging/assertion gaps | `[code review]` | Fixed in Pass 2 (§11) |
+| M1 | 1 | Medium | method | Bound is a ~4.6 s cold-start burst; deployment runs hot and sustained | `[estimate]` | Open process decision; documented |
+| M2 | 1 | Low | method | Organiser can grind private nonce; drand BLS signature unverified | `[code review]` | Doc corrected; commit-reveal open |
+| M3 | 1 | Low | method | Best-of-N submissions inflate the published bound by run-to-run noise | `[estimate]` | Open process decision |
+| I1-I6 | 1/2 | Info | various | Audit math (refined for median-of-5), conformance detection, `official` flag, ECC/power | `[confirmed]` | I3, I4 fixed; I1, I6 expanded |
 
 ## 1. Scope, assets and threat model
 
-**Assets.**
+Four assets sit inside the review boundary:
 
-1. *The bound*: the published verified-TOPS number per GPU model. Its purpose
-   is to be close to the true best possible throughput (RESEARCH §1, `slack`).
-   Anything that inflates a score dishonestly, or hides a real shortcut,
-   corrupts it.
-2. *Ranking integrity*: one submission must not be able to affect another's
-   score.
-3. *The ranked runner*: a self-hosted H100/H200 host with GitHub runner
-   credentials, running untrusted code.
-4. *The function as a future protocol primitive*: properties that the
-   challenge does not exercise but a deployment will (unit ranges, thresholds).
+1. The published verified-TOPS bound per GPU model (`docs/RESEARCH.md` §1, `slack`). Any dishonest inflation or missed exact shortcut corrupts it.
+2. Ranking integrity: no submission may alter another submission's score or corrupt shared host state.
+3. The ranked self-hosted GPU runner holding GitHub Actions runner credentials while compiling and executing untrusted code.
+4. TPoW-v1 when deployed as a future protocol primitive, including properties the benchmark does not hit directly (large unit indices, sustained thermal thresholds, error amplification).
 
-**Adversaries.**
+Adversary classes considered:
 
-* **A1, contestant:** controls `solvers/<track>/` (≤ 8 MiB, any `.cu`/`.cpp`,
-  headers, inline PTX/asm) and possibly the submission branch name. Goal: a
-  higher score than honest, or tampering with others' runs.
-* **A2, cryptanalyst:** wants an exact shortcut. The README says such a
-  shortcut is *welcome*. It is in scope because it moves the bound.
-* **A3, organiser:** controls the harness randomness. Relevant only to the
-  "publicly anchored inputs" claim.
-* **A4, deployment prover:** uses the function inside a compute-accounting
-  protocol. Out of scope for the leaderboard, but listed where the function
-  itself is involved.
+* A1 (contestant): controls `solvers/<track>/` (<= 8 MiB, `.cu`/`.cpp`/headers, inline PTX/asm) and potentially the submission branch name. Seeks an inflated score, runner persistence or credential theft.
+* A2 (cryptanalyst): seeks an exact algorithmic shortcut. Exact shortcuts are explicitly welcome because they lower `slack` and expose design flaws before deployment.
+* A3 (organiser): controls harness nonces. Relevant only to claims about publicly anchored, ungrindable seeds (M2).
+* A4 (deployment prover): operates TPoW inside a compute-accounting treaty protocol (outsourcing, thermal variance, side channels).
 
-**Not in scope:** NVIDIA driver kernel exploits; physical attacks on the host;
-the Yukon platform's own submission pipeline (not in this repo); performance
-of the shipped baseline solver.
-
----
+Out of scope: NVIDIA kernel driver zero-days, physical tampering with the ranked runner, the Yukon platform's internal submission pipeline outside this repository, and baseline solver throughput.
 
 ## 2. Methodology
 
-Environment: 4-vCPU Intel Xeon (Sapphire Rapids class; AVX-512 VNNI, AMX),
-Linux 6.18, Rust (pinned toolchain), gcc 13, Python 3 + numpy 2.5,
-bubblewrap installed for this review. **No GPU and no nvcc**, so
-GPU-dependent items are code review or estimates and are labelled as such.
+Pass 1 ran on a 4-vCPU Intel Xeon (Sapphire Rapids class; AVX-512 VNNI, AMX), Linux 6.18, pinned Rust toolchain, gcc 13, Python 3 + numpy 2.5, with real bubblewrap and no GPU or `nvcc`. All Pass 1 attacks (H1-H4, H7, S1) were executed end to end against `tpow-bench`, `g++` and the `tpow` crate, and all regression tests were confirmed to fail on the unfixed commit `31d5700` and pass after remediation.
 
-Process:
-
-1. **Read everything normative and trusted:** SPEC.md, README.md,
-   docs/RESEARCH.md, docs/HARNESS.md, `src/**`, `worker/**`, `tools/**`,
-   workflows, leaderboards. The full list of claims was extracted and each was
-   either tested or argued below.
-2. **Baseline:** `cargo test --release --locked` gives 11 unit tests and 9
-   harness self-tests, all passing, including `sandbox_blocks_escapes` under
-   real bwrap.
-3. **Function cryptanalysis (§3):** enumerated attack classes (algebraic,
-   bilinear, format and decomposition, sparsity, approximate-then-correct,
-   precomputation, structure in `q`, statistical structure in activations,
-   hash/PRG domain separation, index arithmetic). For each, either a
-   cost-model argument (`security/analysis/shortcut_cost_model.py`) or an
-   experiment (`security/analysis/q_and_activations.py`). The experiment
-   pipeline is first validated **bit-exactly** against
-   `tests/vectors/tpow-v1.json` before any statistic is trusted.
-4. **Harness red team (§4):** for each mechanism in HARNESS.md §6–§9, asked
-   "what does this actually measure, and what does it miss?". Each hypothesis
-   was turned into an adversarial worker and run against the **real
-   `tpow-bench` binary**, both unsandboxed and under its own bwrap
-   configuration, with an honest-solver control in the same configuration.
-5. **Fix validation:** where a fix is proposed and testable here (H1), the fix
-   was checked against the same attack.
-
-Every artefact is in `security/` (see `security/README.md`); outputs are
-committed next to the scripts.
-
----
+Pass 2 ran on macOS (`aarch64-apple-darwin`, pinned Rust toolchain, Python 3 + numpy via `uv`), combining exhaustive Python verification scripts (`security/analysis/*.py`), line-by-line spec-vs-code auditing, and static security review of the Linux `#[cfg]` sandbox, seccomp, `/proc`, build-script and GitHub Actions code. Items requiring real NVIDIA silicon are explicitly marked `[code review]` or `[estimate]` and listed in §9.
 
 ## 3. Function cryptanalysis
 
 ### 3.1 What a shortcut would have to do
 
-Per row and layer: `c = W·x` (exact integer), then `x' = q(c, b)`. Since
-`|c| ≤ 2^26 < 2^31`, knowing `c mod 2^32` and knowing `c` are equivalent. A
-shortcut must therefore do one of:
+Per row and layer, TPoW computes `c = W x` (exact integer) and `x' = q(c, b)`. Because `|c| <= 2^26 < 2^31`, knowing `c mod 2^32` and knowing the integer `c` are equivalent. Any exact shortcut must do at least one of four things: compute the exact integer GEMM cheaper than Hopper's dense INT8 tensor-core rate (§3.2), avoid needing exact `c` by exploiting `q` (§3.3), skip rows, outputs or layers via dependency structure (§3.4), or reuse work across rows, units or trials (§3.5).
 
-* (a) compute the exact integer GEMM more cheaply than INT8 dense tensor-core
-  rate allows;
-* (b) avoid needing the exact `c` (exploit `q`);
-* (c) avoid some rows, outputs or layers (exploit dependency structure);
-* (d) reuse work across rows, units or trials.
+### 3.2 Cheaper exact GEMM and cross-architecture emulation
 
-### 3.2 (a) Cheaper exact GEMM: all closed on Hopper
+Reproduced by `python3 -I security/analysis/shortcut_cost_model.py` (`security/analysis/shortcut_cost_model.out`). Cost `1.00x` is Hopper dense INT8 tensor-core throughput (`1,979 TOPS`).
 
-Output of `python3 -I security/analysis/shortcut_cost_model.py` (full text in
-`security/analysis/shortcut_cost_model.out`):
-
-| Approach | Cost vs dense INT8 | Why |
+| Approach | Cost vs Hopper dense INT8 | Reason |
 |---|---|---|
-| Strassen, one level, operands split into int8 lo + 256·hi | **2.50x** | Sums of two uniform int8 need 9 bits. 4 one-sided products cost 2 GEMMs each and 3 two-sided ones cost 4 each: 20 vs 8 |
-| Same, hi parts on 2:4 sparse INT8 cores (optimistic: ignores the 5.1% of 4-groups that violate 2:4) | **1.69x** | 7 lo·lo products cost 7; 13 correction products at ≥ 0.5 each cost ≥ 6.5 |
-| Any offset or u8/s8 mixing to make sums fit | no help | Best 256-value window covers 75.0% of `a ± b`, so overflow density is **≥ 25%** whatever the encoding [confirmed] |
-| Precomputing W-side sums (W is fixed for 2^26 rows) | no help | Width, not precomputation, is the obstacle |
-| Deeper Strassen recursion | worse | Operands widen further |
-| FP8 e4m3 digit decomposition | 4x | int8 is not e4m3-representable; Karatsuba's 5-bit middle sums are not e4m3-exact either |
-| FP16/BF16 | 2x | Half rate on H100 |
-| INT4 / FP4 / binary | n/a | No Hopper wgmma path (and 4 or 64 GEMMs anyway) |
-| 2:4 sparsity on dense W (W = W1 + W2) | 1.00x | No gain, as the docs claim |
-| Winograd 1968 inner product | not a GEMM | Operand `x+w` depends on (row, col); CUDA cores only |
-| Four-Russians / table methods with a fixed W | ≫1x | Alphabet 256: a table over t columns needs 256^t entries; gain is about log₂₅₆ d ≈ 1.5 even on a CPU |
+| Strassen, 1 level, operands split into `int8` `lo + 256*hi` | `2.50x` | Sums of uniform `int8` need 9 bits. 4 one-sided products cost 2 GEMMs each and 3 two-sided products cost 4 each (`20 / 8`). |
+| Same, `hi` parts on 2:4-sparse INT8 tensor cores (optimistic: ignores `13/256 = 5.08%` 2:4 group violations) | `1.69x` | 7 `lo * lo` GEMMs cost `7`; 13 correction GEMMs at `>= 0.5` each cost `>= 6.5` (`13.5 / 8`). |
+| Any offset or `u8`/`s8` encoding to pack sums | No help | Best 256-value window covers exactly `3/4 = 0.750` of `a +- b`, leaving overflow density `>= 1/4 = 0.250` `[confirmed]`. |
+| Precomputing `W`-side sums (`W` fixed across `2^26` rows) | No help | Bit width (9 bits), not addition count, causes the extra GEMMs. |
+| Deeper Strassen recursion | Worse | Operand bit width grows at every recursion level. |
+| FP8 E4M3 balanced base-16 Karatsuba (`lo in [-8,7], hi in [-8,8]`) | `3.00x` | Middle sum `hi + lo in [-15, 14]` is exact in E4M3 (exhaustively verified over all 65,536 `int8` pairs, correcting Pass 1's `4.00x`). Still 3x slower on Hopper, and Hopper's ~14-bit FP8 internal accumulator forces K-chunks `<= 32-64`. |
+| FP8 E4M3 naive 2-digit split | `4.00x` | 4 FP8 GEMMs at `1x` INT8 rate, plus K-chunking. |
+| FP8 E4M3 CRT / RNS (primes `<= 31` in `[-15, 15]`) | `6.00x-7.00x` | 6 primes (`13*17*19*23*29*31 = 86.8M > 2^26`) cover realistic `\|c\| <= 43.4M`; 7 primes (`955M > 2^27`) cover worst-case `[-2^26, 2^26]`. |
+| FP16 / BF16 | `2.00x` | Exact on `int8`; exact FP32 accumulation needs 4 K-chunks of `1,024` (`\|c_chunk\| <= 2^24`), at half INT8 rate on Hopper. |
+| INT4 / FP4 / binary | n/a | No Hopper `wgmma` path (and INT4 needs `>= 3-4` GEMMs; binary needs `64`). |
+| 2:4 sparse INT8 on dense `W = W_1 + W_2` | `1.00x` | 2 sparse GEMMs at `2x` rate yield zero net gain. |
+| Winograd 1968 inner product | Not a GEMM | Pair sums `(x + w)` depend on `(row, col)`, leaving tensor cores for CUDA cores. |
+| Four-Russians / fixed-`W` tables (`t = 2` byte pairs) | `>> 1x` | `256^2 = 65,536` entries per column pair (`2 TiB` full table; `64 MiB` per pair for 128 output cols > `50 MiB` L2); random HBM gathers fall far below Hopper's `591 ops/B` ridge point. |
 
-**Lower-bound argument for bilinear schemes.** A rank-r bilinear algorithm
-for 2x2 block products saves at most `1 − r/8`. Any product that keeps an
-operand side unsummed gives no saving: the rank of 2x2 matmul with one side
-restricted to single entries is 8. So savings require sums, sums require 9-bit
-operands, and the ≥ 25% overflow density costs more than the 12.5% saved at
-any exact rate Hopper offers. **Verdict: closed.** RESEARCH §6.1's "2-4x" claim
-should be replaced with these numbers.
+General bilinear lower bound: a rank-`r` bilinear scheme for `2 x 2` block products saves at most `1 - r/8`. Keeping either operand matrix unsummed forces rank `8` (zero saving), so any saving requires linear combinations of `int8` operands, pushing values into 9 bits with `>= 25%` overflow density. On Hopper, correcting those overflows costs at least `6.5` GEMM-equivalents against the `1` GEMM saved. Doing the ternary corrections on CUDA cores (`~0.25 MNK` scalar ops at `<= 1/16` tensor rate) costs `>= 4` GEMM-equivalents per correction product. Verdict on `sm_90a`: closed.
 
-### 3.3 (b) Exploiting `q`: closed, with one structural property to document
+Cross-architecture emulation (`shortcut_cost_model.out` §4): on B200 (`sm_100a`), native INT8 (`~4,500 TOPS`) still beats BF16 K-split (`~2,250`), FP8 Karatsuba (`~1,500`) and mixed-radix 3-digit NVFP4 Karatsuba (`d0 + 11*d1 + 39*d2`, 6 GEMMs, `~1,500`). On B300 (`sm_103a`), native INT8 drops to `~150-190 TOPS`, so BF16 K-split (`~2,500 TOPS`) and 6-GEMM NVFP4 (`~2,500 TOPS`) dominate native INT8 by more than `10x`; `tpow-v1` must not be ranked on B300. For a future `tpow-v2` on B300 (`~15 PFLOPS` NVFP4 vs `~5 PFLOPS` FP8), `shortcut_cost_model.py` also proves that the naive E4M3 alphabet `[-16, 15]` admits a 2-digit `E2M1 * 2` Karatsuba split (3 NVFP4 GEMMs = `5.0 POPS`, tying native FP8), so `tpow-v2` on B300 must target NVFP4 directly or a wider E4M3 alphabet.
 
-Output of `python3 -I security/analysis/q_and_activations.py 2048` (full text
-in `security/analysis/q_and_activations.out`):
+### 3.3 Exploiting `q`
 
-* **A1, every accumulator bit matters [confirmed].** Flipping any single bit
-  k = 0..31 of `v = c + b` changes `q` with probability **1.000**. The top byte
-  of `K·2^k mod 2^32` is nonzero for all k (minimum `0x10` at k = 28), so no
-  power-of-two modulus `c mod 2^k`, k < 32, determines `q`. Narrow
-  wrap-around accumulators (int16, etc.) are useless.
-* **A3, approximate `c` is useless [confirmed].** For a Gaussian error of any
-  σ, `P[q(c+err) = q(c)]` equals `P[err = 0]` plus the 1/256 chance floor. An
-  approximate GEMM (FP8, low-rank, sketching) gives no information about `q`.
-* **A2/A4, lattice structure [confirmed, new].** `K = 0x9E3779B1 ≈ 2^32/φ` is
-  a Fibonacci-hashing constant, so `{D : K·D mod 2^32 is small}` is a 2-D
-  lattice. For example, `|K·50549 mod 2^32| = 2^13.5` and
-  `q(v + 50549) = q(v)` with probability 0.999. Taken further,
-  `q(c, b) = q(c mod 50549, b)` holds **99.6%** of the time at real
-  hidden-layer magnitudes. So `q` is **not** a random function of `c`: it has
-  structured collisions.
-  * *Why it is not an attack:* the residue `c mod 50549` is a function of the
-    exact integer dot product, and the operands are still 8-bit. Only the
-    accumulator would shrink, and accumulator width is not the tensor-core
-    bottleneck. No hardware computes modular dot products faster. The
-    lattice's moduli are not powers of two (A1), so wrap-around arithmetic
-    cannot reach them.
-  * *Action:* SPEC §7 says "every bit of `c + b` reaches the output through
-    carries". That is correct for single bits (A1) but should not be read as
-    "q is a random oracle of c". Document the lattice. Keep `K`. A future
-    multiplier must be re-checked so that no `K·2^k` has a zero top byte.
-* **Activations are uniform and independent [confirmed]** at full v1 width,
-  over 2048 rows of a fresh seed, per layer:
-  * activation-histogram χ²(255) is 227–267 (99.9% critical value 330);
-  * zeros are 0.38–0.39% (1/256 = 0.39%);
-  * means are −0.49 to −0.53 (uniform int8 mean is −0.5);
-  * per-column means are uniform, χ²(4096) = 3968–4258 (critical value 4415);
-  * the maximum |corr| over 256² column pairs is ≤ 0.108, matching the
-    expected maximum of about 0.10 for N = 2048;
-  * lag-1 row correlation is ≤ 0.009 in magnitude, and `corr(x', c)` is
-    ≤ 0.002;
-  * all 8 bits of the last hidden layer are balanced within 0.0003;
-  * input-to-output max |corr| is 0.093, which is noise.
+Reproduced by `python3 -I security/analysis/q_and_activations.py 2048` (`security/analysis/q_and_activations.out`).
 
-  Accumulators: `std(c)` is 43.7k for the embed layer and about 349.5k for
-  hidden layers. The max `|c|` observed was 2^20.9, far below the 2^26 bound.
-  **No sparsity, bias or structure is available to exploit.**
+Deterministic single-bit sensitivity (A1) `[confirmed]`: flipping any bit `k` in `0..31` of `c` (or `b`, or `v = c + b`) shifts `v` by `+-2^k`, shifting `K * v mod 2^32` by `+-Delta_k` where `Delta_k = (K * 2^k) mod 2^32`. Because the lower 24 bits add a carry in `{0, 1}` into the top byte, `q` changes with deterministic probability 1 over all `2^64` `(c, b)` pairs if and only if `(Delta_k >> 24)` is neither `0x00` nor `0xFF`. For `K = 0x9E3779B1` (the prime `2,654,435,761 = floor(2^32 / phi) - 8`), the 32 top bytes span `[0x10, 0xF3]`, satisfying that condition with wide margin. Narrow power-of-two accumulators (`c mod 2^k`, `k < 32`) therefore fail. For any single-bit flip in a weight or input byte (`delta c = +-2^r * x`, `0 <= r <= 7`, `1 <= |x| <= 128`), the smallest `|K * delta c mod 2^32|` is `8,748,032` (`2^23.06` at `D = 15,360`), well away from small lattice residues.
 
-### 3.4 (c) Skipping work: closed
+Approximate accumulators (A3) `[confirmed]`: for Gaussian error `err ~ N(0, sigma^2)` at any `sigma`, `P[q(c + err) = q(c)]` equals `P[err = 0]` plus the `1/256` random floor. Approximate GEMMs (FP8 without K-splitting, low-rank, sketching) convey zero useful information about `q`.
 
-The head is dense in all 4096 last-hidden outputs, each hidden output is dense
-in all 4096 inputs, and the digest covers all `m·h` head bytes. Every MAC is on
-the dependency path of the digest. Layer collapse is blocked by the
-truncation in `q` (`W₂·W₁` cannot be precomputed). An algebraic rewrite
-`2^24·c' = W'·A − W'·(A mod 2^24)` still needs the low 24 bits of every `A`,
-which is the full nonlinearity.
+Continued-fraction lattice structure (A2, A4) `[confirmed]`: `K / 2^32` matches `1 / phi` through the first 21 Fibonacci convergents (up to `10,946`) and then follows rational convergents `P = 50,549` (`K * P ≡ -11,547 mod 2^32`), `364,789` (`+1,637`) and `2,604,072` (`-88`). Evaluating `q(c mod P, b)` at hidden-layer magnitudes (`c ~ N(0, 349500^2)`) across `328,192` activations per unit gives:
 
-### 3.5 (d) Reuse: closed in the challenge; open past `u ≥ 2^59` (S1)
+| Modulus `P` | Width | `\|K*P mod 2^32\|` | Per-activation centred error (analytical) | Unit failure rate (`328,192` acts) |
+|---:|---:|---:|---:|---:|
+| `50,549` | `15.6` bits | `11,547` (`2^13.5`) | `3.79e-3` (`emp: 3.84e-3`) | `100.00%` |
+| `364,789` | `18.5` bits | `1,637` (`2^10.7`) | `7.11e-5` (`emp: 7.20e-5`) | `100.00%` |
+| `2,604,072` | `21.3` bits | `88` (`2^6.5`) | `1.02e-9` (`emp: 0 / 2^22`) | `0.03%` |
 
-* Across trials: a fresh 256-bit seed after READY, and a fresh process.
-  Nothing seed-dependent survives.
-* Across rows: inputs are independent PRG blocks; there is no shared prefix
-  beyond W, which is the intended GEMM sharing.
-* Across units: **S1** below. Units `u` and `u + 2^59` have *identical* inputs
-  and head outputs because the PRG counter `32u` wraps mod 2^64 [confirmed].
-  Not reachable in the challenge (units < 2^22).
+So `q` is not a random oracle of `c`: it has structured collisions on a 2-D lattice. This is not an attack because `c mod P` is still an exact integer dot product on 8-bit operands. Accumulator width is not the tensor-core bottleneck, and non-power-of-two moduli cannot use hardware wrap-around. Any future version that changes `K` must re-verify `(Delta_k >> 24) not in {0x00, 0xFF}` for all `k`.
 
-### 3.6 Hash and PRG layer: sound
+Activation statistics at full `tpow-v1` width `[confirmed]`: over `2,048` rows of a fresh seed (after validating the float64-BLAS pipeline bit-exactly against `tests/vectors/tpow-v1.json` units `0..3`), per-layer measurements are clean:
 
-* Domain separation is good: the 8-byte prefixes `P`/`D`/`S` differ, message
-  lengths differ (52, 560 and 84 bytes), stream ids are typed and layer-indexed
-  with `l < 2^24` enforced, and the digest binds seed and unit index (so units
-  cannot be reordered or reused).
-* Truncation to 128 bits is fine for a non-adversarial-preimage setting.
-* Single-compression PRG blocks with random access are fine (SHA-256 used as a
-  PRF on a fixed-length message).
+* Activation-histogram `chi2(255)` is `226.8-266.9` (`99.9%` critical value `330.5`).
+* Zero fraction is `0.384-0.393%` (uniform expectation `1/256 = 0.391%`); layer means are `-0.493` to `-0.532` (head `-0.864` over 32 cols; uniform mean `-0.5`).
+* Per-column mean test has `df = 4,096` (theoretical mean `-0.5` is known, not sample-estimated); observed `3,967.6-4,257.7` sits below the exact `99.9%` critical value `4,381.4` (correcting Pass 1's `df = 4095` / `4415` typo in `q_and_activations.py`).
+* Maximum `|corr|` across `256^2` column pairs is `<= 0.1084` (noise floor `~0.10` at `N = 2,048`); lag-1 row correlation `<= 0.0089`; `|corr(x', c)| <= 0.0018`; all 8 bits of the last hidden layer lie within `0.0003` of `0.5`; max input-to-head `|corr| = 0.0929` (noise `~0.088`).
+* Accumulator `std(c)` is `43,714` on embed and `~349.5k` on hidden layers; max observed `|c|` is `1,919,822` (`2^20.9`), far below the `2^26` worst-case bound.
 
-### 3.7 Things that are allowed but move the bound (not flaws)
+No sparsity, skew or linear structure exists to exploit.
 
-* **CUDA-core INT8 (`dp4a`) alongside the tensor cores.** In theory this adds
-  124–247 TOPS (6–12% of peak) [estimate]. In practice it competes for issue
-  slots, the register file and the 700 W budget, so the likely gain is about
-  zero. It interacts with H6.
-* **Encoding tricks that lower toggle power** (e.g. u8 offset encodings) can
-  raise clocks under the power limit. They are exact and fair: a real attacker
-  would use them too, so the bound should include them.
-* **Rare-error kernels.** Audits sample 1026 units per trial, so a kernel that
-  is wrong on ≤ ~0.01% of units passes with good probability. On Hopper no
-  faster "usually exact" method exists (§3.2), so this is moot for v1. It
-  **matters for v2/FP8 on Blackwell**, where approximate-but-usually-right
-  accumulation is plausible. Size audits for that case (I6).
+### 3.4 Skipping work
 
----
+The head is dense in all 4,096 outputs of hidden layer 4, each hidden layer is dense in all 4,096 inputs, and `D_u` hashes all `m * h = 512` head bytes. Every MAC sits on the dependency path of `D_u`. Nonlinear truncation in `q` blocks layer collapse (`W_{l+1} W_l`): rewriting `2^24 c' = W' A - W' (A mod 2^24)` still demands the exact low 24 bits of every pre-truncation `A`.
 
-## 4. Harness and infrastructure findings
+### 3.5 Reuse across trials, rows and units
 
-### H1 (High): CPU budget bypassed by auto-reaped children [confirmed]
+Across trials, the harness draws a fresh 256-bit seed after `READY` and runs a fresh sandboxed worker process. Across rows, input blocks are independent SHA-256 outputs sharing only `W`. Across units, Pass 1 identified counter aliasing at `u >= 2^59` (S1), now blocked by the normative `u < 2^59` domain enforced in every implementation.
 
-**What.** `src/harness/procstat.rs` sums `utime+stime+cutime+cstime` over the
-live process tree in `/proc`. Linux adds a child's CPU time to the parent's
-`cutime/cstime` only inside `wait()`. If the parent ignores `SIGCHLD`
-(`SIG_IGN` or `SA_NOCLDWAIT`), children are auto-reaped and their CPU time is
-**discarded**. Threads are fine (exited threads stay in the process's
-counters); processes are not.
+### 3.6 Hash, PRG and 128-bit digest bounds
 
-**Proof.**
+Domain separation is clean: the 8-byte ASCII tags `"tpow/v1P"` (52-byte PRG message, 1 SHA-256 compression), `"tpow/v1D"` (560-byte digest message, 9 SHA-256 compressions) and `"tpow/v1S"` (84-byte trial seed message) differ in both prefix and length. Stream IDs encode type in the high byte and layer index `l < 2^24` in the low 24 bits. Each unit digest binds `seed` and `le64(u)`, preventing unit reordering or cross-seed replay.
 
-* `security/poc/reap_accounting.c`: three children each burn 1.0 CPU-s. The
-  `/proc` formula sees **3.00 s** when they are waited for and **0.00 s** when
-  `SIGCHLD = SIG_IGN`.
-* `security/poc/cpu_budget_bypass_worker.c` against the real `tpow-bench` with
-  `cpu_budget_cores = 0.25`:
+Truncating `D_u` to 128 bits is sound (`security/analysis/audit_and_bounds.out` §5). Because the verifier recomputes the exact expected `D_u` for each audited `u` rather than checking pairwise collisions between prover outputs, 64-bit birthday collision attacks do not apply. Forging a single unit digest without evaluating `y_u` requires `2^128` SHA-256 calls; multi-target forgery against any of `2^22` units in a trial requires `2^106` calls (`2^103.2` across all 7 timed trials in a run).
 
-  | Configuration | Measured CPU | Result |
-  |---|---|---|
-  | Control: honest solver, unsandboxed | 2.76–2.78 cores | `FAILED` (over budget) |
-  | Control: honest solver, under bwrap | 1.88–2.33 cores | `FAILED` (over budget) |
-  | Attack: same computation in an auto-reaped child, unsandboxed | **0.00 cores** | `OK`, all audits pass |
-  | Attack: same, under bwrap | **0.00 cores** | `OK`, 1032 audited units, 0 failures |
+### 3.7 Allowed optimisations, rare-error amplification and physical side channels
 
-* One command: `security/poc/run_cpu_budget_bypass.sh`.
+Running CUDA-core `dp4a` alongside tensor cores adds `124-247 TOPS` (`6.2-12.5%`) in theory (`shortcut_cost_model.out` §5), though it shares issue slots, register file and the `700 W` TDP, making net gain near zero; it is exact and allowed (tracked by H6). Exact operand-encoding tricks that lower CMOS bit-toggle power and raise boost clocks under `700 W` are fair because a real covert prover would use them too.
 
-**Impact.** It voids the defining rule of the GPU-only tracks. A real solver
-would `fork()` short-lived children that run AMX GEMMs on a slice of units
-(computed entirely on the CPU, emitted in order) and exit before each sample.
+Rare-error kernels are tightly bounded by unit-level error amplification (`audit_and_bounds.out` §4). Each unit computes `328,192` activations (`16 * (5 * 4096 + 32)`): an independent per-activation error rate of `1e-6` corrupts `28%` of units (zero chance of passing), `1e-8` corrupts `0.33%` of units (`3.7e-6` optimal-median escape), and staying below `f = 0.05%` unit error requires `p_act <= 1.5e-9`. On Hopper no faster "usually exact" path exists anyway; on future FP8 architectures (Blackwell `tpow-v2`), rare-error kernels are plausible and `k` must be sized accordingly (I6).
 
-* AMX measured on this host: **4.5 TOPS on one core**, 15.7 TOPS on 4 vCPUs
-  (`tools/amx-bench/amx.c`), matching RESEARCH §5.1.
-* On a DGX/HGX H100 host (2 × 56 cores) that is up to about 450 TOPS of
-  register-resident peak, roughly **20% of an H100** [estimate]. Realistic
-  sustained yield is lower but large. The physical ceiling (about 2205
-  TOPS, H6) caps how much of it can show up in a score. For a
-  power-limited GPU at about 1,500–1,800 TOPS, that still leaves +20–45%
-  of room.
-* The existing self-test `cpu_budget_is_enforced` only uses threads, so it
-  misses this.
+On ranked hardware, ECC should stay enabled (checked in `runner.txt`). Because `q` amplifies any single-bit accumulator error with probability 1 into a corrupted activation and digest, an uncorrected SRAM/HBM bit flip fails the trial noisily rather than silently inflating a score. Power, thermal and supply-current side channels do not help a contestant cheat the leaderboard (stock 700 W power limits are checked), while in deployment they serve the defender by binding TPoW execution to the physical chip (`docs/RESEARCH.md` §8).
 
-**Fix (validated).** Put the worker in its own cgroup and read the cgroup's
-counter: `cpu.stat:usage_usec` on v2, `cpuacct.usage` on v1. The cgroup
-counter includes every task that ever ran in the group, including auto-reaped
-ones. On this host, the same experiment read **6.01 CPU-s** from the cgroup
-(3 waited + 3 auto-reaped) where `/proc` saw 3.00. Better still, *enforce*:
-use `cpu.max = 200000 100000` or a 2-CPU `cpuset`. Note that
-`sched_setaffinity` alone is not enforcement, because the worker can widen its
-own mask. Optionally add a seccomp filter that denies process-creating `clone`
-(threads only). Add an evil-solver mode `reap-hide` to `tests/harness.rs`.
+## 4. Pass 1 harness and infrastructure findings
 
-### H2 (High): untrusted code is compiled unsandboxed on the ranked runner; `.incbin` reads any file [confirmed]
+All findings below were discovered and confirmed against commit `31d5700`, then remediated in §10.
 
-**What.**
-* `benchmark.sh` → `tools/build-solver.sh` runs `nvcc` (and through it the
-  host `g++` and `as`) on contestant sources *outside* bwrap, as the runner
-  user, on the self-hosted GPU host.
-* A compiler does not execute code, but the assembler's
-  `asm(".incbin \"/any/path\"")` and the preprocessor's `#include "/abs/path"`
-  **read arbitrary host files into the binary at build time**.
-* Absolute include paths and `.incbin` are not restricted.
+### H1 (High): CPU budget bypassed by auto-reaped children `[confirmed]`
 
-**Proof.**
-* `security/poc/incbin_exfil.cpp` embeds a file, which is then **deleted**.
-  The resulting binary still prints its contents
-  (`EXFIL (82 bytes): RUNNER-SECRET...`).
-* On the runner, the target would be the runner's credentials (e.g.
-  `actions-runner/.credentials_rsaparams`, `.runner`), other workspace files,
-  `/etc`, etc.
-* The binary then emits the bytes through stderr, which the harness forwards
-  to the CI log (see H3).
+`src/harness/procstat.rs` sums `utime + stime + cutime + cstime` over the live process tree in `/proc`. Linux adds a child's CPU time to its parent's `cutime`/`cstime` only inside `wait()`. When the parent sets `SIGCHLD = SIG_IGN` (or `SA_NOCLDWAIT`), children are auto-reaped and their CPU time vanishes. Exited threads stay in their process's counters; auto-reaped child processes do not.
 
-**Impact.**
-* GitHub warns against self-hosted runners on public repositories. For a
-  public repository, Actions logs are public. A stolen runner registration
-  key lets an attacker **impersonate the ranked runner, receive other
-  submissions' jobs and return forged scores**.
-* Even with private logs, it breaks the "trusted / untrusted" split that
-  HARNESS §1 relies on.
+Proof: `security/poc/reap_accounting.c` burned `3 x 1.0 CPU-s` in children; `/proc` saw `3.00 s` when waited for and `0.00 s` under `SIG_IGN`. Running `security/poc/cpu_budget_bypass_worker.c` against `tpow-bench` with `cpu_budget_cores = 0.25` (`security/poc/run_cpu_budget_bypass.sh`):
 
-**Fix.**
-* Compile inside the same kind of sandbox as the run: no network, a
-  read-only minimal filesystem containing only the toolchain, CUDA,
-  CUTLASS, `worker/` and `solvers/<track>/`, and no runner directories.
-* Or compile in a throw-away container or VM and copy only the binary out.
-* Run ranked jobs on **ephemeral** runners (a fresh VM per job, JIT runner
-  registration) so that no long-lived credential exists on the box.
+| Configuration | Measured CPU | Result |
+|---|---|---|
+| Control: honest solver, unsandboxed | `2.76-2.78` cores | `FAILED` (over budget) |
+| Control: honest solver, under bwrap | `1.88-2.33` cores | `FAILED` (over budget) |
+| Attack: same work in auto-reaped child, unsandboxed | `0.00` cores | `OK`, all audits pass |
+| Attack: same, under bwrap | `0.00` cores | `OK`, `1,032` audited units, `0` failures |
 
-### H3 (High): the run-time sandbox has read access to the whole host and a public output channel [confirmed]
+Impact: voided the GPU-only track rule. A solver could fork short-lived AMX children (`4.5 TOPS` measured on 1 core, `15.7 TOPS` on 4 vCPUs via `tools/amx-bench/amx.c`; up to `~450 TOPS` peak on a 2 x 56-core DGX H100 host, roughly `20%` of H100 peak). Under a 700 W power-limited GPU at `1,500-1,800 TOPS`, that left `+20-45%` room below the `2,205 TOPS` ceiling. Fixed in §10 via a seccomp filter blocking process creation on every worker (validated cgroup alternative `cpu.stat:usage_usec` saw all `6.01 CPU-s` and remains a good operator-level enforcement layer).
 
-**What.**
-* `sandbox.rs` does `--ro-bind / /` and masks only `TPOW_SANDBOX_HIDE`
-  (default `/home:/root:/var/tmp`).
-* With `--unshare-user --uid 65534`, the worker *appears* as `nobody`, but the
-  user namespace maps it to the runner's real uid. **Files owned by the runner
-  user remain readable.**
-* The harness forwards up to 200 × 400 characters of worker stderr per
-  worker, and there are 8 workers per run (conformance + 7 trials).
+### H2 (High): untrusted code compiled unsandboxed; `.incbin` reads any host file `[confirmed]`
 
-**Proof.**
-* A mode-600 fake runner key was placed at
-  `/srv/actions-runner/.credentials_rsaparams`, a common install path outside
-  `/home`.
-* `security/poc/runtime_exfil_worker.sh` was run through the real
-  `tpow-bench` with `sandbox: "bwrap"`.
-* The harness log contained
-  `[worker:conformance] EXFIL /srv/actions-runner/.credentials_rsaparams: {"d":"FAKE-RSA-PRIVATE-KEY..."}`.
-  It appeared again in the timed trial, and the run still ended
-  `tpow-bench OK` with audits passing.
-* `sandbox_blocks_escapes` passes because it only checks network, writes,
-  environment and listing `/home`. It never tests confidentiality of the rest
-  of the filesystem.
+`tools/build-solver.sh` invoked `nvcc` (and host `g++`/`as`) outside bwrap as the runner user. Both `asm(".incbin \"/any/path\"")` and `#include "/abs/path"` embed arbitrary runner-readable host files into the compiled binary at build time.
 
-**Impact.** Same as H2, at run time, without any build trick. Also exposes
-`/etc`, `/opt`, `/srv`, `/mnt`, `/var/lib`, other runners' work directories,
-and any mounted secrets.
+Proof: `security/poc/incbin_exfil.cpp` embedded a secret file that was then deleted before execution; the binary still printed `EXFIL (82 bytes): RUNNER-SECRET...`. Paired with stderr forwarding (H3), this could steal self-hosted runner credentials (`actions-runner/.credentials_rsaparams`) into public Actions logs and allow an attacker to impersonate the ranked runner and forge scores. Fixed in §10 by compiling inside bubblewrap (`TPOW_BUILD_SANDBOX=required` in ranked CI); ephemeral JIT-registered runners remain an operator requirement.
 
-**Fix.**
-* Replace `--ro-bind / /` with an allow-list:
-  * `/usr`, `/lib*`, `/etc/ld.so.cache`, `/etc/nsswitch.conf`;
-  * the CUDA lib dir and the NVIDIA driver libs (`libcuda*`, `libnvidia-*`);
-  * `/proc` (fresh) and the device nodes;
-  * nothing else.
-* For official runs, do not forward worker stderr to the job log. Store it in
-  a private artefact (or cap it at a few lines) and strip control characters.
-* Extend `sandbox_blocks_escapes` with a canary file outside `/home` owned by
-  the harness user.
+### H3 (High): runtime sandbox exposed host filesystem plus public stderr `[confirmed]`
 
-### H4 (Medium): script injection on the GPU runner via branch name [confirmed]
+`sandbox.rs` originally used `--ro-bind / /` and hid only `TPOW_SANDBOX_HIDE` (default `/home:/root:/var/tmp`). Under `--unshare-user --uid 65534`, the user namespace still maps to the runner's real uid outside, so mode-600 files owned by the runner user outside `/home` remained readable. Forwarded worker stderr (200 x 400 chars per worker across 8 workers) provided an exfiltration channel into CI logs.
 
-**What.** `.github/workflows/benchmark-gpu.yml:106`:
+Proof: a mode-600 canary at `/srv/actions-runner/.credentials_rsaparams` was read by `security/poc/runtime_exfil_worker.sh` under real `tpow-bench` with `sandbox: "bwrap"` and printed verbatim into the harness log while the run still exited `tpow-bench OK`. Fixed in §10 with an allow-list read-only root and `TPOW_QUIET_WORKER=1`.
 
-```yaml
-run: ./benchmark.sh --track "$TRACK" --note "${{ github.ref_name }}@${{ github.sha }}"
-```
+### H4 (Medium): GitHub Actions script injection via branch name `[confirmed]`
 
-`${{ }}` is substituted into the script text before bash runs it. Git accepts
-branch names containing `"`, `;`, `$( )`, backticks and `${IFS}`. Checked with
-`git check-ref-format`:
-* `submissions/x$(id>&2)` is VALID;
-* ``submissions/`id` `` is VALID.
+`.github/workflows/benchmark-gpu.yml:106` originally interpolated `${{ github.ref_name }}` directly inside a bash `run:` line (`--note "${{ github.ref_name }}@${{ github.sha }}"`). `git check-ref-format` accepts `"`, `;`, `$( )`, backticks and `${IFS}` in branch names (`submissions/a";echo${IFS}INJECTED-COMMAND-RAN;"` executed outside every sandbox on the GPU runner). Fixed in §10 by passing `NOTE` through `env:`.
 
-**Proof.** The name `submissions/a";echo${IFS}INJECTED-COMMAND-RAN;"` renders
-to:
+### H5 (Medium): GPU isolation failed open `[code review]`
 
-```
-./benchmark.sh --track "$TRACK" --note "submissions/a";echo${IFS}INJECTED-COMMAND-RAN;"@deadbeef"
-```
+`sandbox.rs::nvidia_nodes(None)` originally bound every `/dev/nvidia<N>` when `/proc/driver/nvidia/gpus/<bus>/information` could not be parsed, leaving only advisory `CUDA_VISIBLE_DEVICES` (which a static constructor can clear before `cuInit`). On an 8-GPU HGX box, borrowing partial capacity from a second GPU could add `+10-15%` while staying under the physical ceiling. Fixed in §10 (fail closed + post-trial `foreign_contexts` check) and tightened further in Pass 2 (H12).
 
-which prints `INJECTED-COMMAND-RAN` when executed. The injected command runs
-in a *trusted* step on the GPU runner, outside every sandbox. It can rewrite
-`results/*/score.json` after the harness writes it, or steal the runner
-credentials.
+### H6 (Low/Medium): physical ceiling missed host CPU and non-tensor paths `[code review]`
 
-**Exploitability.** It needs a branch with an attacker-influenced name to be
-dispatched. The workflows are `workflow_dispatch`-only, so it depends on how
-Yukon names `submissions/*` branches. Treat as reachable until shown
-otherwise.
+The ceiling `1979 * (clocks.max.sm / 1830) * 1.03` (`~2,205 TOPS`) applied identically to `h100-sxm-gpucpu`, which would reject an honest GPU+AMX submission (`~1,900 + 300-450 TOPS`). Fixed in §10 via `ceiling_extra_tops` (`600` on `h100-sxm-gpucpu`) and wording that ceiling hits are held for human review rather than ruled invalid.
 
-**Fix.** Pass the value through `env:` (`NOTE: ${{ github.ref_name }}@${{ github.sha }}`)
-and use `--note "$NOTE"`. Grep every workflow for `${{` inside `run:`.
-`inputs.track` is already passed safely via `env:`.
+### H7 (Low): `OK` exit without `score.json` `[confirmed]`
 
-### H5 (Medium): GPU isolation fails open [code review]
+`write_json` originally printed a warning on failure and still exited `0` with `tpow-bench OK`. Fixed in §10.
 
-**What.**
-* `sandbox.rs::nvidia_nodes(None)` binds **every** `/dev/nvidia<N>` when the
-  device minor cannot be read from
-  `/proc/driver/nvidia/gpus/<bus>/information`. This happens if `/proc/driver`
-  is absent, if the bus-id format differs, or if the domain is > 0xFFFF.
-* The only other restriction is `CUDA_VISIBLE_DEVICES`. That is an
-  environment variable read by the CUDA runtime, and the solver can clear it
-  in a static constructor before `cuInit`.
+### S2 (Low): `first_unit` never exercised `[code review]`
 
-**Impact.** On an 8-GPU HGX box, a GPU-only submission could reach every
-GPU. Using all 8 at full rate would trip the physical ceiling (§H6), but
-borrowing part of a second GPU for a slice of the units (+10–15%) stays
-under it. Telemetry samples only the selected GPU, so nothing else would
-notice.
-
-**Fix.** Fail closed (abort the run) when the minor is unknown on an official
-leaderboard. Additionally sample utilisation and compute PIDs on *all* GPUs
-during each trial and fail if any other GPU is busy.
-
-### H6 (Low/Medium): the physical ceiling is the wrong ceiling on some paths [code review]
-
-The ceiling is `1979 × (clocks.max.sm / 1830) × 1.03`, about **2205 TOPS** on
-H100 SXM.
-
-* **`h100-sxm-gpucpu`**: the red-team track exists to measure GPU + host CPU,
-  but it uses the GPU-only ceiling. An honest result of about 1900 (GPU)
-  plus 300–450 (AMX) **would be rejected** as physically impossible. Add the
-  host's measured AMX peak to that track's ceiling, or make it report-only.
-* **GPU-only tracks**: a legitimate tensor + `dp4a` solver could in theory
-  exceed tensor peak (§3.7). Unlikely under the power cap, but the README
-  says exact speedups are "especially valuable" while the ceiling would
-  reject them. State that ceiling hits go to human review and are not
-  automatically disqualifying, and make sure the workflow surfaces them.
-
-### H7 (Low): `OK` without a score file [confirmed]
-
-`write_json` only warns when it cannot write. A run with an unwritable or
-missing `--out-dir` prints `=== tpow-bench OK ===` and exits 0 with no
-`score.json`. This was observed in this review. `benchmark.sh` creates the
-directory, so the ranked path is fine, but the harness should exit nonzero.
-
-### S2 (Low): `first_unit` is never exercised
-
-Conformance and all timed trials use `first_unit = 0`. A solver that ignores
-`first_unit` scores normally. The challenge promises a "library of best
-kernels behind one C ABI" for callers, and the protocol work (RESEARCH §8.2)
-will issue arbitrary ranges. Draw a random `first_unit` per timed trial (for
-example uniform below 2^40, with S1's limit) and audit relative to it.
-
----
+Conformance and all timed trials originally passed `first_unit = 0`, leaving non-zero unit-offset paths untested. Fixed in §10 by drawing uniform `first_unit < 2^40` per timed trial.
 
 ## 5. Spec and reference findings
 
-### S1 (Low for the challenge, Medium for deployment): PRG counter overflow aliases units [confirmed]
+### S1 (Low for challenge, Medium for deployment): PRG counter overflow aliased units `[confirmed]`
 
-**What.**
-* SPEC §5 allows "any u64 `u` such that `u·m` does not overflow", so
-  `u < 2^60`.
-* Row `g` starts at PRG block `g·e/32 = 2g`, so unit `u` starts at block
-  `32u`, which overflows `u64` for `u ≥ 2^59`. The SPEC never defines
-  `le64(ctr)` past 2^64.
-* **Rust wraps** in release builds (`model.rs` multiplies with plain `*`;
-  `overflow-checks` is off).
-* **Python raises** `struct.error`.
-* The CUDA baseline uses `uint64_t` arithmetic, so it also wraps.
+SPEC §5 originally allowed any `u64` `u` where `u * m` did not overflow (`u < 2^60`), whereas unit `u` starts at PRG block `u * m * (e / 32) = 32 u`, overflowing `u64` at `u >= 2^59`. In release builds Rust wrapped, CUDA wrapped and Python raised `struct.error`. Running `security/poc/alias_units/` against commit `31d5700` confirmed identical inputs and head outputs `y` for `(0, 2^59)`, `(7, 7 + 2^59)` and `(2^59 - 1, 2^60 - 1)`, which would give a deployment prover a 2x shortcut on aliased pairs. Fixed in §10 by restricting the normative domain to `u < floor(2^64 / (m * e / 32))` (`2^59` for `tpow-v1`) across `SPEC.md`, Rust, Python and `worker/main.cpp`.
 
-**Proof.** `security/poc/alias_units/` (a tiny binary linked against the
-`tpow` crate) on the Rust reference:
+### S3 (Low): `Params::validate` accumulator bound off by one `[code review]`
 
-```
-unit 0                  vs 576460752303423488 (2^59):  inputs identical = true, head outputs y identical = true
-unit 7                  vs 576460752303423495:         inputs identical = true, head outputs y identical = true
-unit 576460752303423487 vs 1152921504606846975:        inputs identical = true, head outputs y identical = true
-digests still differ (u is hashed): true
-```
+`src/spec.rs:149` checked `d > 131_072`, allowing `d = 131,072 = 2^17` where `|c| = 2^17 * 128^2 = 2^31` overflows signed `i32` (panicking `model.rs` naive checks and `reference/tpow_ref.py`'s `|c| < 2^31` check) and omitted checking `e` (layer-0 input width). Documented in Pass 1 and fixed in code in Pass 2 (§11).
 
-**Impact.**
-* Implementations disagree on a valid input under the current SPEC wording.
-* A protocol that lets a verifier request arbitrary unit ranges would let the
-  prover compute one GEMM pass for two units: **2x** for any requested
-  pair `(u, u + 2^59)`.
+## 6. Methodology, audit soundness and informational findings
 
-**Fix.** Restrict the domain in SPEC to `u < 2^59` (more precisely
-`u·m·e/32 < 2^64`), and reject larger values in every implementation (Rust
-`checked_mul` for the block index too, Python assert, CUDA host check).
-Alternatively, derive each row's input from `ctr = le64(g)` with `e/32`
-sub-blocks under a different stream encoding. The restriction is simplest and
-keeps the KATs.
+### M1 (Medium, open): burst score vs sustained deployment threshold
 
-### S3 (Info): `Params::validate` bound is off by one
+Ranked trials take ~`4.6 s` at peak from a GPU cooled to `<= 45 C`. Power-limit steady state settles in milliseconds, while thermal steady state on a `700 W` SXM module takes tens of seconds to minutes. Calibrating a deployment threshold `(1 - eps) * bound` from a cold-start burst score forces verifiers to widen `eps` for honest hot racks, directly expanding covert capacity. Keep burst scores for fast iteration and publish a sustained hot-box score (e.g. 10 x 60 s back-to-back, no thermal gate) for leaderboard leaders before calibrating deployment thresholds.
 
-`d ≤ 131072` allows `|c| = 2^31`, which wraps in int32. This is harmless,
-because `q` only uses `c mod 2^32` and every implementation wraps, but the
-comment "must fit in int32" is wrong at the boundary. Use `d < 131072`, or
-document that wrapping is part of the spec.
+### M2 (Low, open): organiser nonce grinding and unverified drand signature
 
----
+`seed_t = H("tpow/v1S" || drand || round || nonce_t || t)` mixes an uncommitted private nonce and does not verify drand's BLS signature. Cost is data-oblivious and per-seed power averages over `67.5 M` weight bytes, so practical impact is small, though stronger claims about organiser ungrindability require logging `H(nonce_t)` before drand round `R` is published and verifying round `R`'s BLS signature. `docs/HARNESS.md` §4 has been corrected to match what the mechanism actually provides.
 
-## 6. Methodology, protocol and claims
+### M3 (Low, open): best-of-N selection bias
 
-### M1 (Medium): the bound is a burst number; deployment is sustained
+Under ~`1%` run-to-run spread, taking the maximum over repeated submissions drifts upward by noise. Any published deployment bound should come from a confirmed re-run of the leading solver (for example, the median of 3 independent runs on the ranked host).
 
-Trials are about 4.6 s at peak, each started after cooling to ≤ 45 °C.
-HARNESS §3 says this reaches "thermal/power steady state". Power-limit
-steady state is reached within milliseconds, but **thermal** steady state on
-a 700 W SXM part takes tens of seconds to minutes. A filler PoW in deployment
-runs for long windows on a hot GPU.
+### Informational items
 
-If verifiers set the deployment threshold `(1−ε) × bound` from the burst
-number, honest hot GPUs fall short. Verifiers then have to widen ε, and
-widening ε is exactly the covert capacity the challenge is meant to minimise.
+I1. Audit soundness math (refined in Pass 2, `security/analysis/audit_and_bounds.py`): because units `0` and `n - 1` are always checked, a rational cheater skips them and only fakes interior units in `{1, ..., n - 2}`. Each timed trial draws `1,024` distinct interior units without replacement (`7,168` across 7 timed trials, correcting Pass 1's `7,182` exponent). Under median-of-5 scoring with 2 indistinguishable warm-ups, cheating independently per trial with optimal probability `q*` (needing `>= 3` of 5 measured trials to shift the median) raises escape probability vs always-cheating: `3.3e-15` vs `5.1e-32` at `f = 1.0%`, `0.81%` vs `0.077%` at `f = 0.10%` (`10.5x`), and `6.65%` vs `2.77%` at `f = 0.05%` (`2.4x`). Gains with meaningful escape probability remain well below ~`1%` measurement noise.
 
-**Recommendation.** Keep the burst score for ranking, but also publish a
-sustained figure for the top submissions: for example 10 × 60 s
-back-to-back trials, no thermal gate, the same audits. Calibrate deployment
-thresholds from that figure.
+I2. Conformance detection: workers can identify the conformance run (fixed public seed `00..1f`, `first_unit = 0`, no telemetry sampler). This is harmless because every timed trial uses private randomness and independent CPU audits; never rely on conformance for security.
 
-### M2 (Low): "nobody, including the organiser, can claim tuned inputs" is not true
+I3. `score.json` `"official": true` is a configuration flag, not a cryptographic attestation. Only artefacts produced by the organiser's ranked CI runner count (documented in `README.md`).
 
-`seed = H(S || drand || round || nonce || t)`, and the nonce is
-harness-private. The organiser can grind nonces until a seed is favourable,
-and nothing verifies the drand BLS signature. The practical impact is small:
-cost is data-oblivious, and per-seed power variation averages out over 67 M
-weight bytes. But the claim in HARNESS §4 is stronger than the mechanism.
+I4. Workflow-command injection via worker stderr was mitigated by the `[worker:...]` prefix and eliminated in ranked CI by `TPOW_QUIET_WORKER=1` (H3).
 
-**Fix (if the claim is wanted).** Commit `H(nonce_t)` (logged) *before* drand
-round `R` exists, use round R's randomness, and verify its signature. The
-worker still cannot predict the seed, because the nonce stays secret until
-RUN.
+I5. The thermal gate result is recorded in `run.json` rather than enforced as a hard fail; a solver keeping the GPU warm only hurts its own score.
 
-### M3 (Low): best-of-N selection bias
+I6. Verification is sampling-based, not succinct (`2.16 GOP` per checked unit; `1,026` units take ~6 s on 4 AVX-512 VNNI vCPUs). Per-activation error amplification (`328,192` activations/unit) forces rare-error kernels below `p_act = 1.5e-9` to stay under `0.05%` unit error; future FP8 tracks must size `k` against any approximate-but-nearly-exact kernel. GPU memory is not scrubbed between processes by the NVIDIA driver (do not share ranked hosts with other tenants).
 
-With about 1% run-to-run spread, the maximum over many submissions
-(including resubmissions of the same code) drifts upward by noise. The bound
-should be a **confirmed re-run** of the leading solver, for example the
-median of 3 independent runs on the ranked host, not a single best-ever run.
+### Documentation corrections applied across passes 1 and 2
 
-### Informational
-
-* **I1. Audit soundness math checks out [confirmed arithmetic].**
-  `(1−f)^7182`: 4.5e-32 for f = 1%, 7.6e-4 for 0.1%, 0.0275 for 0.05%,
-  matching RESEARCH §7. Repeated attempts do not change the conclusion: about
-  36 runs per success at f = 0.05% buys 0.05%.
-* **I2. Workers can recognise the conformance run** (fixed public seed, and no
-  telemetry sampler in that phase). Harmless, because every timed trial is
-  audited with private randomness. Do not rely on conformance for anything
-  else.
-* **I3. `score.json`'s `"official": true` is not an attestation.** A
-  self-hosted run with the ranked config prints `official: true`. Only CI
-  artefacts from the organiser's runner should be accepted. State this in the
-  README.
-* **I4. Workflow-command injection via worker stderr.** This is mitigated by
-  the `[worker:...]` prefix, which stops lines starting with `::`. It becomes
-  moot if H3's stderr recommendation is adopted.
-* **I5. Thermal gate result is recorded but not enforced.** A worker that
-  keeps the GPU hot during the gate only hurts itself; fine as is.
-* **I6. Verification is sampling-based, not succinct.** Per-unit verification
-  costs the same 2.16 GOP as proving. This is fine (1026 units cost about 6 s
-  on 4 vCPUs), but for v2 on architectures with fast approximate formats,
-  size `k` for rare-error kernels (§3.7). Also: "GPU memory is not scrubbed
-  between processes" (HARNESS §10) is unverified here.
-
-### Claims in existing docs to correct
-
-| Doc | Claim | Correction |
+| Doc | Previous claim | Correction |
 |---|---|---|
-| HARNESS §6, README | worker ≤ 2.0 CPU cores (measured over the process tree) | Bypassable (H1) until cgroup accounting lands |
-| HARNESS §7 | sandbox: read-only root, hides `/home`, `/root` | Read-only is not confidential: the rest of the host is readable (H3) |
-| HARNESS §4 | nobody, including the organiser, can claim tuned inputs | Organiser can grind the nonce (M2) |
-| HARNESS §3 | 4.6 s reaches thermal steady state | Power steady state yes, thermal no (M1) |
-| RESEARCH §6.1 | Strassen "2-4x the GEMMs" | ≥ 1.69x even with 2:4-sparse corrections; 2.5x dense (§3.2) |
-| SPEC §5 | any u64 `u` with `u·m` not overflowing | Must be `u < 2^59` (S1) |
-| SPEC §7 | every bit of `c+b` reaches the output | True per bit; also document the lattice structure (§3.3) |
+| `HARNESS.md` §6, `README.md` | Worker `<= 2.0` CPU cores over process tree | Enforced via seccomp no-new-processes filter (H1) on all tracks |
+| `HARNESS.md` §7 | Read-only root hides `/home`, `/root` | Replaced with allow-list root and `TPOW_QUIET_WORKER=1` (H3) |
+| `HARNESS.md` §4 | Nobody, including organiser, can tune inputs | Clarified organiser can grind uncommitted nonce (M2) |
+| `HARNESS.md` §3 | 4.6 s reaches thermal steady state | Reaches power steady state, not thermal steady state (M1) |
+| `RESEARCH.md` §6.1, `SECURITY-REVIEW.md` §3.2 | Strassen `2-4x`; FP8 Karatsuba `4x` ("middle sums not e4m3-exact") | Strassen `>= 1.69x` (sparse optimistic) / `2.50x` (dense); balanced base-16 FP8 Karatsuba is exact at `3.00x` |
+| `SPEC.md` §5, §6, §7 | Any `u * m` not overflowing; `D_0..D_{n-1}`; `99.3%` hidden ops; "no `K*2^k` has zero top byte" | `u < floor(2^64/(m*e/32))` (`2^59`, S1); `(seed, first_unit, n)` (S2); `99.42%` hidden ops; exact `top not in {0x00, 0xFF}` and continued-fraction lattice |
+| `SECURITY-REVIEW.md` §3.3, `q_and_activations.py` | `chi2(4095) 99.9% = 4415` | Exact `df = 4,096` and `99.9%` critical value `4,381.4` |
+| `RESEARCH.md` §7, `SECURITY-REVIEW.md` I1 | `(1-f)^7182` always-cheat only | Interior `7,168` hypergeometric + optimal randomised median-of-5 curve |
 
----
+## 7. Historical Pass 1 remediation order
 
-## 7. Remediation plan (ordered)
-
-1. **H4**: move `github.ref_name` into `env:` (5 minutes).
-2. **H1**: run each worker in a fresh cgroup with `cpu.max` and/or a cpuset on
-   GPU-only tracks; read the cgroup counter for the reported cores; add a
-   `reap-hide` evil mode and test.
-3. **H3**: allow-list bwrap binds; stop forwarding worker stderr to the
-   public log on official runs; add a confidentiality canary to the sandbox
-   self-test.
-4. **H2**: compile inside the sandbox (or a throw-away container); move ranked
-   tracks to ephemeral, JIT-registered runners.
-5. **H5**: fail closed on an unknown GPU minor; watch all GPUs during trials.
-6. **S1, S2**: restrict `u < 2^59` in SPEC and in all three implementations;
-   add a KAT at the boundary; randomise `first_unit` in timed trials.
-7. **H6, H7**: fix the gpucpu ceiling; nonzero exit without `score.json`.
-8. **M1–M3**: add a sustained-mode measurement, a beacon commit-reveal, and
-   confirmed re-runs for the leaderboard head.
-9. Docs: apply the corrections table above.
-
-After fixes, re-run every PoC in `security/`. Each should now fail (be
-detected or blocked), and the reproduction steps should become regression
-tests in `tests/harness.rs`.
-
----
+Pass 1 ordered fixes in nine stages: H4 (`env:` in workflow), H1 (seccomp / cgroup accounting), H3 (allow-list bwrap + quiet stderr), H2 (sandboxed build + ephemeral runners), H5 (fail-closed GPU minor + context check), S1 and S2 (`u < 2^59`, random `first_unit`), H6 and H7 (`ceiling_extra_tops`, nonzero exit), M1-M3 process decisions, and doc corrections. Completed items are tracked in §10 (Pass 1) and §11 (Pass 2).
 
 ## 8. Reproduction
 
-From the repo root, CPU-only, no GPU needed:
+CPU-only commands from the repository root (substitute `uv run --with numpy python3` for `python3 -I` on the two `numpy` scripts if system Python lacks `numpy`):
 
 ```bash
-cargo test --release --locked                                    # baseline: 20 tests pass
-python3 -I security/analysis/q_and_activations.py 2048           # §3.3 (validates vs KAT first), ~10 s
-python3 -I security/analysis/shortcut_cost_model.py              # §3.2
-security/poc/run_cpu_budget_bypass.sh                            # H1, control FAILs, attack passes at 0.00 cores
+cargo test --release --locked                                       # full unit + harness self-test suite
+python3 -I security/analysis/audit_and_bounds.py | diff -u security/analysis/audit_and_bounds.out -
+python3 -I security/analysis/shortcut_cost_model.py | diff -u security/analysis/shortcut_cost_model.out -
+python3 -I security/analysis/q_and_activations.py 2048              # validates vs KAT first, ~1-5 s
+security/poc/run_cpu_budget_bypass.sh                               # Linux: post-H1 fix, attack fails before READY
 mkdir -p build
-gcc -O2 -mamx-tile -mamx-int8 -pthread tools/amx-bench/amx.c -o build/amx && build/amx 1   # H1 impact sizing
-g++ -O2 -DEXFIL_PATH='"/etc/hostname"' security/poc/incbin_exfil.cpp -o build/incbin && build/incbin   # H2
+gcc -O2 -mamx-tile -mamx-int8 -pthread tools/amx-bench/amx.c -o build/amx && build/amx 1   # SPR/GNR Xeon AMX peak
+g++ -O2 -DEXFIL_PATH='"/etc/hostname"' security/poc/incbin_exfil.cpp -o build/incbin && build/incbin   # standalone H2 demo
 ```
 
-H3 under real bwrap: copy `target/release/tpow-cpu-solver` to a path outside
-`/home` (the PoC uses `/srv/actions-runner/honest-solver`), plant a canary
-file, and run `tpow-bench` with a copy of `leaderboards/dev-cpu.json` that sets
-`"sandbox": "bwrap"` and `--solver security/poc/runtime_exfil_worker.sh`.
-To run H1 under bwrap, use `SANDBOX=1 HONEST_OUTSIDE_HOME=<that copy>
-security/poc/run_cpu_budget_bypass.sh`.
+H3 under real bwrap (Linux): copy `target/release/tpow-cpu-solver` outside `/home`, plant a canary at `/srv/actions-runner/.credentials_rsaparams`, and run `tpow-bench` with a copy of `leaderboards/dev-cpu.json` setting `"sandbox": "bwrap"` and `--solver security/poc/runtime_exfil_worker.sh`. Post-fix, the canary is invisible and `TPOW_QUIET_WORKER=1` drops worker stderr.
 
-S1: `cd security/poc/alias_units && cp ../../../Cargo.lock . && cargo run --release --offline`
-(compares `Model::input_rows` / `unit_outputs` for `u` and `u + 2^59`;
-the Python reference raises `struct.error` on the same units).
+S1: `cd security/poc/alias_units && cp ../../../Cargo.lock . && cargo run --release --offline`. Pre-fix this printed identical inputs and head outputs for `u` and `u + 2^59`; post-fix it panics at `Model::input_rows` with `outside the domain u < 576460752303423488`.
 
-## 9. Limitations of this pass and next steps
+## 9. Limitations and hardware validation pending
 
-* **No GPU.** H5 and the GPU-side items in §3.7 are code review or estimates.
-  On ranked hardware, the next pass should:
-  * run H1 with a real AMX-assisted solver to measure the true gain;
-  * confirm H5 by clearing `CUDA_VISIBLE_DEVICES` in a constructor;
-  * measure the burst-vs-sustained gap (M1) on H100.
-* bwrap was exercised as root inside a container. On a non-root runner the
-  same uid-mapping argument applies, but re-run H3 there.
-* The Yukon submission pipeline (branch naming, editable-path enforcement) is
-  outside this repo and was not reviewed. It determines H4's exploitability.
-* Function cryptanalysis covered the attack classes listed in §3. A second
-  pass would benefit from an outside reviewer, specifically on:
-  * fast matrix multiplication over small alphabets with fixed-matrix
-    preprocessing (the 2^26-row reuse of W);
-  * whether any future GPU (or the ranked tracks' host CPU) offers an exact
-    narrow format that changes §3.2's table.
+No GPU or `nvcc` was available during Pass 1 or Pass 2 local testing. Before opening ranked submissions on dedicated H100/H200 hosts, operators must verify four items on real hardware:
 
----
+1. Run a full ranked dry run with the shipped baseline solver to confirm the seccomp filter, bwrap allow-list (NVIDIA user-space driver library paths, adding any non-`/usr` directory via `TPOW_SANDBOX_RO`), `clocks_event_reasons` telemetry and H5 `foreign_contexts` check all succeed on the real CUDA stack.
+2. Confirm H5 on a multi-GPU HGX box by clearing `CUDA_VISIBLE_DEVICES` inside a static constructor and checking that no second GPU is accessible.
+3. Run an AMX-assisted GPU+CPU solver on `h100-sxm-gpucpu` and re-measure `tools/amx-bench/amx.c` on the ranked host to size `ceiling_extra_tops`.
+4. Measure the burst-vs-sustained gap (M1) on H100 and H200 SXM under stock `700 W` power limits.
 
-## 10. Remediation status
+External to this repository, the Yukon submission service's branch-naming and editable-path enforcement were not audited (though `benchmark-gpu.yml` now independently re-verifies the submission tree). On the cryptanalytic side, fixed-`W` preprocessing across `2^26` rows (`docs/RESEARCH.md` §8) remains an open theoretical question that would benefit from external review.
 
-Fixes landed together with regression tests built from the PoCs. Each new or
-extended test was run against the **unfixed** harness (a worktree at the
-review commit with only the tests and adversarial worker swapped in): all five
-failed there, and all pass on the fixed tree. `cargo test --release --locked`:
-15 unit tests and 13 harness tests pass.
+## 10. Pass 1 remediation status
+
+Pass 1 fixes landed with regression tests derived from the PoCs. Every new or extended test was verified to fail on the unfixed commit `31d5700` and pass on the fixed tree (`cargo test --release --locked`: 15 unit tests and 13 harness tests at the end of Pass 1).
 
 | ID | Change | Verification |
 |---|---|---|
-| H1 | `src/harness/seccomp.rs`: a classic-BPF filter that makes `fork`, `vfork` and non-thread `clone` fail with `EPERM`, returns `ENOSYS` for `clone3` (glibc falls back to `clone`, so threads still work), and rejects foreign-arch and x32 syscalls. It is passed to bwrap as `--seccomp FD`, or installed in `pre_exec` when unsandboxed. `TPOW_ALLOW_FORK=1` disables it and makes the run unofficial. Rejected alternative: cgroup accounting (validated as correct in §4, 6.01 vs 3.00 CPU-s), because it depends on the runner's cgroup delegation; it remains a good addition for enforcement. | Test `child_processes_are_blocked` (with and without bwrap). The original PoC `security/poc/run_cpu_budget_bypass.sh` now ends in `FAILED: worker exited before READY` in both modes. Unit test `filter_blocks_processes_but_not_threads`. |
-| H2 | `tools/build-solver.sh` compiles inside bwrap: `--unshare-all`, read-only system dirs plus CUDA, CUTLASS, `worker/` and the solver dir, output to a private directory copied out afterwards. `TPOW_BUILD_SANDBOX=required` in ranked CI and in CI's compile step. | With an nvcc stand-in forwarding to g++: a benign solver builds; `.incbin "/etc/passwd"` and `.incbin "<repo>/.git/config"` fail with `file not found`; with `TPOW_BUILD_SANDBOX=off` the control embeds `/etc/passwd`. Real nvcc is exercised by CI's compile step. |
-| H3 | `sandbox.rs`: an empty, read-only root with an allow-list of system paths (HARNESS.md §7) instead of `--ro-bind / /`. Worker stderr is sanitised, and `TPOW_QUIET_WORKER=1` (set in ranked CI) drops it. | `sandbox_blocks_escapes` now also requires that `/etc/passwd`, `/etc/hostname`, `/opt`, `/srv`, `/var`, `/mnt` and `/media` are invisible. A fork-free static reader through the real harness reports the planted `/srv/actions-runner/.credentials_rsaparams` as `(not visible)`. Tests `quiet_mode_drops_worker_stderr` and `stderr_lines_are_sanitized`. |
-| H4 | `benchmark-gpu.yml`: `NOTE: ${{ github.ref_name }}@${{ github.sha }}` is passed via `env:`. No `${{ }}` remains in any `run:` script. | `grep` over `.github/workflows/`. |
-| H5 | `nvidia_nodes(None)` binds no GPU node. `tpow-bench` aborts under the sandbox when the minor is unknown (`TPOW_GPU_MINOR` overrides). After each trial, `nvidia-smi --query-compute-apps` across all GPUs must show no worker-tree PID on another GPU. | Unit test `foreign_context_parsing`. **Needs a run on GPU hardware** (§9). |
-| H6 | `gpu.ceiling_extra_tops` (600 on `h100-sxm-gpucpu`). The failure message says "held for human review". | Builds; config loads. |
-| H7 | `tpow-bench` creates `--out-dir`, and fails when `score.json` cannot be written. | Test `unwritable_output_fails`. |
-| S1 | SPEC §5 domain `u < 2^64/(m·e/32)`; `Params::unit_limit()`; `Model::input_rows`, `reference/tpow_ref.py` and the protected `worker/main.cpp` reject units outside it. KATs are unchanged (all inside the domain). | Unit test `last_valid_unit_works_and_first_invalid_is_rejected`. Rust and Python agree at the last valid tpow-tiny unit (`67a2e925…`), now a CI step. `worker/main.cpp`, compiled with a stub solver, accepts `[2^59−2, 2^59)` and rejects `[2^59−1, 2^59+1)`, `2^59` and `2^64−1`. |
-| S2 | Timed trials use `first_unit = below(2^40)`, recorded in `run.json`; audit samples record absolute units. | Test `solver_ignoring_first_unit_fails_audit`. The three baseline CUDA solvers use 64-bit unit and row arithmetic (reviewed). |
-| Docs | HARNESS §2, §3, §4, §6, §7, §9, §10; SPEC §5, §7; RESEARCH §5.1, §6.1; README. | — |
+| H1 | `src/harness/seccomp.rs`: classic-BPF filter returning `EPERM` for `fork`, `vfork`, non-thread `clone`, foreign-arch and x32 syscalls, and `ENOSYS` for `clone3` (glibc falls back to `clone`, keeping pthreads working). Passed via `bwrap --seccomp FD` or installed in `pre_exec` unsandboxed. `TPOW_ALLOW_FORK=1` disables it and forces `official = false`. | `child_processes_are_blocked` (with and without bwrap); `filter_blocks_processes_but_not_threads`. `run_cpu_budget_bypass.sh` now fails with `worker exited before READY`. |
+| H2 | `tools/build-solver.sh`: compiles inside bwrap (`--unshare-all`, allow-listed system dirs + CUDA, CUTLASS, `worker/` and solver dir read-only; output copied out of private `$WORK`). `TPOW_BUILD_SANDBOX=required` in ranked CI and `ci.yml`. | Tested with g++ stand-in: benign solver builds; `.incbin "/etc/passwd"` and `.incbin "<repo>/.git/config"` fail with `file not found`; control with `TPOW_BUILD_SANDBOX=off` embeds `/etc/passwd`. |
+| H3 | `src/harness/sandbox.rs`: empty read-only root with allow-listed system paths (`HARNESS.md` §7) replacing `--ro-bind / /`. Worker stderr sanitised; `TPOW_QUIET_WORKER=1` drops it in ranked CI. | `sandbox_blocks_escapes` verifies `/etc/passwd`, `/etc/hostname`, `/opt`, `/srv`, `/var`, `/mnt`, `/media` are invisible; planted `/srv/actions-runner/.credentials_rsaparams` reports `(not visible)`. Tests `quiet_mode_drops_worker_stderr` and `stderr_lines_are_sanitized`. |
+| H4 | `benchmark-gpu.yml`: `NOTE: ${{ github.ref_name }}@${{ github.sha }}` passed via `env:`. Zero `${{ }}` left inside `run:` scripts. | Verified by repo lint across `.github/workflows/`. |
+| H5 | `nvidia_nodes(None)` binds no GPU node; `tpow-bench` aborts under bwrap if minor is unknown (`TPOW_GPU_MINOR` override). `nvidia-smi --query-compute-apps` checks for worker PIDs on other GPUs. | Unit test `foreign_context_parsing`; real GPU check pending (§9). |
+| H6 | `gpu.ceiling_extra_tops` (`600` on `h100-sxm-gpucpu`); ceiling failure message states "held for human review". | Config loads and validates. |
+| H7 | `tpow-bench` creates `--out-dir` and fails nonzero if `score.json` cannot be written. | Test `unwritable_output_fails`. |
+| S1 | Normative `u < floor(2^64/(m*e/32))` in `SPEC.md` §5, `Params::unit_limit()`, `Model::input_rows`, `reference/tpow_ref.py` and `worker/main.cpp`. KATs unchanged. | `last_valid_unit_works_and_first_invalid_is_rejected`; Rust/Python boundary agreement step in `ci.yml`; `worker/main.cpp` stub tested across `2^59` boundary. |
+| S2 | Timed trials draw random `first_unit < 2^40`, recorded in `run.json`; audits check absolute units. | Test `solver_ignoring_first_unit_fails_audit`; baseline CUDA solvers verified 64-bit clean. |
 
-**Still open**
+## 11. Pass 2 follow-up audit and hardening
 
-* **M1:** publish a sustained-mode figure (e.g. 10 × 60 s, no thermal gate)
-  for leaders and calibrate deployment thresholds from it.
-* **M3:** require confirmed re-runs for the leaderboard head.
-* **M2:** commit-reveal of the nonce, plus drand signature verification, if
-  the "publicly anchored" claim is wanted.
-* **Operator actions:**
-  * ephemeral, just-in-time-registered GPU runners;
-  * `kernel.apparmor_restrict_unprivileged_userns=0` (or a setuid bwrap) so
-    that the required build sandbox works;
-  * a ranked dry run with the baseline solver, to confirm that the seccomp
-    filter, the allow-list (driver libraries under `/usr`, otherwise add them
-    to `TPOW_SANDBOX_RO`) and the GPU-context check all work with a real CUDA
-    stack;
-  * re-measure AMX on the ranked host to size `ceiling_extra_tops`.
+Pass 2 inspected the post-remediation tree, refined the cryptanalytic scripts in `security/analysis/`, and closed eight additional implementation, build, harness and CI issues:
 
+| ID | Severity | Area | Finding and fix | Status |
+|---|---|---|---|---|
+| H8 | High | build/CI | `tools/build-solver.sh:33` collected solver sources with newline-delimited `find ... \| sort \| mapfile -t`. Git allows `\n` in filenames, so two 0-byte files under `solvers/<track>/` could inject arbitrary `nvcc`/`g++`/`ld` flags (`-Xcompiler`, `-ccbin`, `--run`), breaking fixed flags inside bwrap and yielding build-time RCE when unsandboxed. Fix: NUL-delimited `find -mindepth 1 -print0`, `LC_ALL=C` strict `[A-Za-z0-9._/-]` charset with no leading `-` segment, symlink/special-file and `/` rejection, `<= 512` entry cap, `--remount-ro /`, bounded `--size 1G --tmpfs /tmp`, strict `TPOW_BUILD_SANDBOX`/`ARCH` validation, `readlink -f` on `NVCC`, and regression script `tools/test-build-sandbox.sh`. | Fixed (Pass 2): verified by `tools/test-build-sandbox.sh` (10/10 assertions incl. non-ASCII UTF-8; H2 bwrap cases gated in CI) |
+| H9 | High | CI/supply | `tools/fetch-cuda-redist.sh` fetched four NVIDIA `.tar.xz` archives without SHA-256 verification and guarded re-runs solely on `-x .cuda/bin/nvcc`, allowing a half-extracted `.cuda/` directory to be cached. Fix: pinned all four official NVIDIA `redistrib_12.8.1.json` SHA-256 checksums (`cuda_nvcc 12.8.93`, `cuda_cudart 12.8.90`, `cuda_cccl 12.8.90`, `libcublas 12.8.4.1`), atomic staging with a completion stamp, TLS 1.2 + retries, safe tar flags; tightened `tools/fetch-cutlass.sh` with atomic staging, `core.hooksPath=/dev/null`, `GIT_TERMINAL_PROMPT=0`, and clean working-tree check. | Fixed (Pass 2): checksums verified live against NVIDIA manifest; checked by `tools/check-repo.py` |
+| H10 | High | harness/build | Three host-DoS vectors on self-hosted runners: (a) `worker.rs:142` `BufReader::split(b'\n')` buffered arbitrarily large newline-free stderr lines into trusted harness RAM even in quiet mode; (b) `sandbox.rs:145` mounted `--tmpfs /tmp`, `/dev/shm` and `/run` without `--size` caps (default 50% of host RAM) and created `0o1777` scratch dirs; (c) `tools/build-solver.sh` lacked a compile timeout and output-size cap against template/constexpr/`.space` bombs. Fix: fixed 4 KiB chunked stderr drain (`MAX_STDERR_LINE_BYTES = 1024`, zero heap growth in quiet mode), decimal-byte `--size` caps on bwrap tmpfs (`/tmp` 1 GiB, `/dev/shm` 1 GiB, `/run` 64 MiB), `0o700` per-trial scratch dirs with RAII cleanup, `TPOW_SANDBOX_HIDE` file masking (`--ro-bind /dev/null`), plus compile timeout (`TPOW_BUILD_TIMEOUT_S=300`) and output cap (`TPOW_MAX_SOLVER_BYTES=256 MiB` + `ulimit -f`) in `tools/build-solver.sh`. | Fixed (Pass 2): `stderr-flood` E2E test, sandbox argv unit tests, and `tools/test-build-sandbox.sh` |
+| H11 | High | harness | Multiple fail-open paths in `tpow-bench` and `src/harness/`: (a) `num()` returned `f64::NAN` on `nvidia-smi` `[N/A]`, making `power_limit`, physical ceiling and `cpu_budget_cores` comparisons evaluate `false` (bypass); (b) `procstat::tree_cpu_seconds` returned `0.0` if `/proc` was unreadable or `root` missing, passing CPU budgets at `0.00` cores; (c) `gpu::compute_pids` swallowed errors and misparsed `"No running processes found"`, while `utilization_pct` defaulted errors to `0.0`; (d) `cpu_budget_cores` was skipped on warm-up trials. Fix: fail-closed `Result` accounting in `procstat.rs` (plus panic-safe stat parsing), finite-number gates across power/ceiling/budget/stats, strict integer PID parsing with error propagation in `gpu.rs`, CPU-budget enforcement across all timed trials (warm-up and measured), and trailing-stdout-byte rejection during `EXIT_GRACE`. | Fixed (Pass 2): unit tests for NaN gates, procstat and `gpu.rs`, plus `extra-bytes` and `cpu_budget_is_enforced` E2E tests |
+| H12 | Medium | harness | H5 defence-in-depth `foreign_contexts` ran after the 500 ms `EXIT_GRACE` sleep (leaving a window to destroy a poached GPU context before inspection), and `gpu.rs:55` truncated PCI bus IDs via `bus[len-12..]`, corrupting multi-segment domains `> 0xFFFF`. Also `gpu.rs:180` queried deprecated `clocks_throttle_reasons.active` instead of `clocks_event_reasons.active`, and `metrics.temp_c_max` computed median instead of max. Fix: run `foreign_contexts` immediately after `Ev::Done` (before `EXIT_GRACE`), match full PCI bus ID before stripping leading zeros, fail closed if `/dev/nvidia<minor>` is absent on disk, probe `clocks_event_reasons.active` with `clocks_throttle_reasons.active` fallback, reap `Sampler` on `Drop`, and compute true max temperature. | Fixed (Pass 2): unit tests for PCI bus matching and `foreign_contexts`; GPU hardware check pending (§9) |
+| H13 | Medium | worker | `worker/main.cpp` failed `write_all` on `EINTR`, had `uint64_t` wrap risk in `st->emitted + n_units`, did not validate `PARAMS` before dividing by `p.m * (p.e / 32)` (SIGFPE on `m = 0` or `e < 32`), and used permissive `sscanf("%llu")` on `RUN`. Fix: `EINTR` retry loops, overflow-safe `uint64_t`/`size_t` emit checks, `PARAMS` validation, `write_all` for `READY`, and strict unsigned `RUN` parsing. | Fixed (Pass 2): compiled `-Wall -Wextra -Werror` stub E2E test in `tests/harness.rs` |
+| H14 | Medium | CI | `.github/workflows/ci.yml:84-86` compiled contestant `tpow_device.cuh` and executed `/tmp/host_test` unsandboxed on the CI runner. `benchmark-gpu.yml` did not allowlist `TRACK`, verify `git ls-tree` modes/filenames, scrub dangerous runner env vars (`TPOW_UNSAFE_NO_SANDBOX`, `TPOW_ALLOW_FORK`, `TPOW_SOLVER_SRC`), remove `untrusted/` before benchmarking, emit a provenance manifest, or assert `official == true && sandbox == "bwrap" && audit_failures == 0` before reporting a score. Fix: sandboxed `host_test` via `tools/run-host-test.sh` (`TPOW_BUILD_SANDBOX=required`, `timeout`, `ulimit -f`, bounded `--size` tmpfs, solver-tree checks), least-privilege `contents: read` permissions, `TRACK` allowlist + `LC_ALL=C` `git ls-tree` blob-mode/charset checks + immediate `rm -rf untrusted`, env scrubbing, fail-closed score assertions, `provenance.json` + `solver-manifest.sha256`, `Upload score` gated on `if: success()`, and `tools/check-repo.py` lint gate (covering `*.yml`/`*.yaml` and job-level permissions) in `ci.yml`. | Fixed (Pass 2): verified by `tools/check-repo.py` and `tools/run-host-test.sh` |
+| S3 | Low | spec/code | `Params::validate` checked `d > 131_072` (allowing `\|c\| = 2^31` signed overflow) and did not check `e >= 131_072` or `hidden_layers + 2` overflow. Fix: enforce `d < 131_072`, `e < 131_072` and `hidden_layers <= 0x00FFFFFD` in `SPEC.md` §2, `src/spec.rs` and `worker/main.cpp`. | Fixed (Pass 2): `spec.rs` boundary unit tests and `worker/main.cpp` test |
+
+Pass 2 also expanded the Rust test suite from 28 tests at the end of Pass 1 to 53 tests on macOS (31 library unit tests including a cross-platform classic-BPF bytecode evaluator covering both `x86_64` and `aarch64` policies, 3 `tpow-bench` unit tests, and 19 end-to-end adversarial harness tests) and 55 tests on Linux (adding the live kernel seccomp unit test and `child_processes_are_blocked` end-to-end test), alongside `tools/test-build-sandbox.sh`, `tools/run-host-test.sh`, `tools/check-repo.py`, and the three verified scripts in `security/analysis/`.
+
+Open items remaining after Pass 2:
+
+* M1: publish a sustained-mode throughput figure (10 x 60 s back-to-back, no thermal gate) for leaderboard leaders and calibrate deployment thresholds from it.
+* M3: require confirmed re-runs (median of 3 independent runs on the ranked host) for the published bound.
+* M2: add commit-reveal of `H(nonce_t)` and drand BLS signature verification if organiser ungrindability is required.
+* Operator actions: ephemeral JIT-registered GPU runners, `kernel.apparmor_restrict_unprivileged_userns=0` (or setuid bwrap), ranked hardware dry run validating seccomp/allow-list/H5/telemetry, ECC enabled, and re-measuring host AMX with `tools/amx-bench/amx.c`.

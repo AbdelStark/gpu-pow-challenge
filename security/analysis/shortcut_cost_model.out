@@ -1,9 +1,9 @@
 1. Operand sums leave int8 (Strassen / Winograd need A11+A22 etc.)
    a+b: range [-256,254], needs 9 bits; best int8 split v = lo + 256*hi
-        hi in {-1,0,1}, density 0.250; groups of 4 violating 2:4 sparsity: 0.051
+        hi in {-1,0,1}, density 0.250 (exact 1/4 = 0.250); 2:4 violations: 0.051 (exact 13/256 = 0.051)
         best any-offset 256-value window covers 0.750 -> overflow density >= 0.250
    a-b: range [-255,255], needs 9 bits; best int8 split v = lo + 256*hi
-        hi in {-1,0,1}, density 0.250; groups of 4 violating 2:4 sparsity: 0.051
+        hi in {-1,0,1}, density 0.250 (exact 1/4 = 0.250); 2:4 violations: 0.051 (exact 13/256 = 0.051)
         best any-offset 256-value window covers 0.750 -> overflow density >= 0.250
 
 2. One level of Strassen (7 block products instead of 8), A = activations, B = W^T
@@ -11,22 +11,43 @@
    B-side sums are free to precompute (W is fixed for 2^26 rows), but are still 9-bit.
    dense split                                                         :  20.0 GEMM-equiv vs 8  -> 2.50x the work
    hi parts on 2:4 sparse tensor cores (optimistic, violations free)   :  13.5 GEMM-equiv vs 8  -> 1.69x the work
-   Lower bound argument: the 7 lo*lo products alone cost 7; Strassen can only win if the
-   13 correction products (4 one-sided + 3x3 two-sided) cost < 1 in total. Each has
-   operand density >= 0.25 (best window above) and the fastest exact engine for it
-   is the 2:4 sparse INT8 core (>= 0.5 each), so corrections cost >= 6.5. Deeper
-   recursion widens operands further. Strassen-like bilinear schemes are NOT profitable.
-   (Doing the ternary corrections on CUDA cores instead: ~0.25*MNK scalar ops at
-   <= ~1/16 of tensor rate -> >= 4 GEMM-equivalents each. Worse.)
+   Lower bound argument: any rank-r bilinear algorithm over Z for 2x2 blocks saves at
+   most 1 - r/8, and keeping either side unsummed forces rank 8 (no saving). The 7
+   lo*lo products alone cost 7; the 13 correction products each have density >= 0.25
+   and cost >= 0.5 on 2:4 sparse INT8 cores (>= 6.5 total). Deeper recursion widens
+   operands further. Scalar ternary corrections on CUDA cores (~0.25*MNK ops at
+   <= 1/16 tensor rate) cost >= 4 GEMM-equivalents each. Strassen is not profitable.
 
-3. Number-format decompositions
-    4.00x  FP8 e4m3: int8 not representable; 2 digits per operand -> 4 GEMMs @1x (3 w/ Karatsuba needs 5-bit sums: not e4m3-exact)
-    2.00x  FP16/BF16 (int8 exact, fp32 acc exact for |c|<2^24 but |c| can reach 2^26): 1 GEMM @0.5x
-     infx  INT4 / FP4 / binary: no Hopper wgmma path (4 or 64 GEMMs anyway)
+3. Number-format decompositions and algorithmic methods on Hopper (sm_90a)
+   FP8 E4M3 balanced base-16 Karatsuba verified EXACT on all 65,536 int8xint8 pairs:
+     hi in [-8,8], lo in [-8,7], hi+lo in [-15,14] (all exact in E4M3; max |mid prod| = 225)
+    3.00x  FP8 E4M3 balanced base-16 Karatsuba: 3 GEMMs @1x (plus Hopper ~14-bit FP8 acc forces K-chunk <= 32-64)
+    4.00x  FP8 E4M3 naive 2-digit split (lo + 16*hi): 4 GEMMs @1x
+    6.00x  FP8 E4M3 CRT/RNS (primes <= 31 in [-15,15]): 6 primes (86,822,723 > 2^26) or 7 (955,049,953 > 2^27) @1x
+    2.00x  FP16/BF16 (int8 exact; exact FP32 acc needs 4 K-chunks of 1024 so |c_chunk| <= 2^24): 1 GEMM @0.5x
+     infx  INT4 / FP4 / binary: no Hopper wgmma path (INT4 needs >=3-4 GEMMs; binary needs 64)
     1.00x  2:4 sparse INT8: dense W = W1 + W2, each 2:4 -> 2 GEMMs @2x
      infx  Winograd-1968 inner product (x+w pairs): operand depends on (row,col) -> not a GEMM; CUDA cores
+     infx  Four-Russians / fixed-W table (t=2 -> 65,536 entries/pair): HBM random gather << 591 ops/B ridge
 
-4. Supplements beyond the tensor cores (not shortcuts: more hardware)
+4. Cross-architecture exact emulation (effective peak TOPS for tpow-v1, datasheet peaks)
+   Architecture         Native INT8   BF16 K-split   FP8 Karatsuba(3x)   NVFP4(>=6x)   Best exact path
+   H100/H200 (sm_90a)          1979            989                 660          n/a    Native INT8 (1,979 TOPS)
+   B200 (sm_100a)              4500           2250                1500         1500    Native INT8 (~4,500 TOPS)
+   B300 (sm_103a)               170           2500                1667         2500    BF16/NVFP4 (~2,500 TOPS) -- DO NOT rank v1
+
+   NVFP4 (E2M1) check for future tpow-v2 design on Blackwell Ultra (B300, ~15 PFLOPS FP4 vs ~5 PFLOPS FP8):
+     E2M1 * 2 integers (15 values): [-12, -8, -6, -4, -3, -2, -1, 0, 1, 2, 3, 4, 6, 8, 12]
+     Full int8 (256 values) with 2 E2M1 digits: max 225 < 256 -> IMPOSSIBLE (needs >= 3 digits)
+     Full int8 with 3 E2M1 digits: uniform-radix Karatsuba fails, but mixed-radix (d0 + 11*d1 + 39*d2)
+       covers all 256 int8 values in 6 NVFP4 GEMMs (verified above -> 1.5 POPS on B200, 2.5 POPS on B300)
+     Naive tpow-v2-fp8 alphabet [-16, 15]:
+       2-digit E2M1*2 naive (4 GEMMs) bases    : [2, 3, 4, 5, 6, 7, 8, 9, 11, 13]
+       2-digit E2M1*2 Karatsuba (3 GEMMs) bases: [4, 5, 6, 7, 8]
+       -> 3 NVFP4 GEMMs @ 15 PFLOPS = 5.0 POPS, tying native B300 FP8! A B300 v2 must
+          target NVFP4 natively or pick an E4M3 integer alphabet that breaks 2-digit E2M1.
+
+5. Supplements beyond the tensor cores (not shortcuts: additional hardware)
    dp4a on CUDA cores, 64 lanes/SM/clk:    124 TOPS theoretical =  6.2% of tensor peak (shares issue slots, RF and the 700 W budget; realistic gain likely ~0)
    dp4a on CUDA cores, 128 lanes/SM/clk:    247 TOPS theoretical = 12.5% of tensor peak (shares issue slots, RF and the 700 W budget; realistic gain likely ~0)
    Host CPU AMX (GPU-only tracks are budgeted at 2 cores; see finding H1 for the bypass):

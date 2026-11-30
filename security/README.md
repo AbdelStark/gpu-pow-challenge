@@ -1,23 +1,29 @@
 # Security review artefacts
 
-Supporting material for [`docs/SECURITY-REVIEW.md`](../docs/SECURITY-REVIEW.md).
-Everything here is CPU-only and needs no GPU.
+Supporting material for [`docs/SECURITY-REVIEW.md`](../docs/SECURITY-REVIEW.md). Every analysis script and proof-of-concept here runs on a CPU without a GPU.
 
-These are **attack proofs-of-concept against the harness as it was at the
-review commit**. All of them are blocked by the fixes recorded in §10 of the
-review, and each has a regression test in `tests/harness.rs`. They stay here
-so the fixes can be re-checked: run them against the current tree and they
-must fail.
+The scripts under `analysis/` verify the cryptanalytic, algebraic, cost-model and statistical claims in `SPEC.md`, `docs/RESEARCH.md` and `docs/SECURITY-REVIEW.md`. Checked-in `.out` files record their reference output so regressions are caught by `diff`.
 
-| Path | Finding | What it shows |
+The programs under `poc/` are attack proofs-of-concept written against the harness at the Pass 1 review commit (`31d5700`). All of them are blocked by the fixes in §10 of the security review and covered by regression tests in `tests/harness.rs`. They stay in the repository so anyone can re-run them against the current tree and confirm they fail.
+
+| Path | Finding | What it checks |
 |---|---|---|
-| `analysis/q_and_activations.py` (+ `.out`) | §3.3 | Bit sensitivity, approximate-`c` uselessness and Fibonacci-lattice structure of `q`; full-width v1 activation statistics (pipeline validated bit-exactly against the KAT first) |
-| `analysis/shortcut_cost_model.py` (+ `.out`) | §3.2 | Cost of Strassen with operand splitting (dense and 2:4-sparse corrections), format decompositions, supplements |
+| `analysis/q_and_activations.py` (+ `.out`) | §3.3 | Exact single-bit sensitivity proof (`top not in {0x00, 0xFF}`), weight-bit sensitivity, continued-fraction lattice (`50549`, `364789`, `2604072`) with unit-level failure rates, approximate-`c` tests, and full-width `tpow-v1` activation statistics (`chi2(4096)` critical value `4381.4`), validated bit-exactly against `tests/vectors/tpow-v1.json` first |
+| `analysis/shortcut_cost_model.py` (+ `.out`) | §3.2 | Exact operand-overflow and 2:4 violation rates, Strassen dense (`2.50x`) and 2:4-sparse (`1.69x`) lower bounds, exhaustively verified balanced base-16 FP8 E4M3 Karatsuba (`3.00x`), FP8 CRT/RNS (`6.00x`), Four-Russians HBM bound, Hopper/B200/B300 emulation matrix, and NVFP4 (`E2M1`) decompositions for `int8` and candidate `tpow-v2` alphabets |
+| `analysis/audit_and_bounds.py` (+ `.out`) | §3.6, §6 I1/I6 | Pure-stdlib deterministic verification of exact op/byte/SHA-256/roofline counts, interior hypergeometric audit soundness (`7,168` draws), optimal randomised median-of-5 cheating bounds, per-activation error amplification (`328,192` activations/unit), and 128-bit digest multi-target security |
 | `poc/reap_accounting.c` | H1 | Linux drops auto-reaped children's CPU time from `/proc` `cutime/cstime` |
-| `poc/cpu_budget_bypass_worker.c` | H1 | Worker that hides all of its CPU work from the harness budget |
-| `poc/run_cpu_budget_bypass.sh` | H1 | One command: control (honest, FAILS budget) vs attack (passes at 0.00 cores) against the real `tpow-bench` |
-| `poc/incbin_exfil.cpp` | H2 | Compile-time embedding of an arbitrary host file into the solver binary |
-| `poc/runtime_exfil_worker.sh` | H3 | Reads a runner-owned mode-600 file from inside the bwrap sandbox and leaks it via stderr |
-| `poc/alias_units/` | S1 | Units `u` and `u + 2^59` have identical inputs and outputs in the Rust reference |
+| `poc/cpu_budget_bypass_worker.c` | H1 | Worker that hides CPU work in an auto-reaped child process |
+| `poc/run_cpu_budget_bypass.sh` | H1 | End-to-end repro against `tpow-bench` (control fails budget; post-fix attack is blocked by seccomp) |
+| `poc/incbin_exfil.cpp` | H2 | Compile-time embedding of an arbitrary host file into the solver binary via `.incbin` |
+| `poc/runtime_exfil_worker.sh` | H3 | Reads a runner-owned mode-600 file from inside bwrap and leaks it via stderr (blocked by allow-list root and `TPOW_QUIET_WORKER=1`) |
+| `poc/alias_units/` | S1 | Requests units `u` and `u + 2^59` against the `tpow` crate (pre-fix aliased inputs; post-fix panics with domain error) |
 
-Run commands are in §8 of the review.
+## Running the analysis scripts
+
+```bash
+python3 -I security/analysis/audit_and_bounds.py | diff -u security/analysis/audit_and_bounds.out -
+python3 -I security/analysis/shortcut_cost_model.py | diff -u security/analysis/shortcut_cost_model.out -
+python3 -I security/analysis/q_and_activations.py 2048
+```
+
+If `numpy` is not installed in the system Python, substitute `uv run --with numpy python3` for the two `numpy` scripts (`audit_and_bounds.py` uses only the Python standard library). Full PoC reproduction commands are in `docs/SECURITY-REVIEW.md` §8.
