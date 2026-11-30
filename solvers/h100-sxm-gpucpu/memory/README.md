@@ -1,51 +1,47 @@
 # H100 SXM + host CPU (red team): solver notes
 
-Record what you tried, what you measured (GPU, numbers, exact command) and
-why. Notes may come from many contributors and agents: treat them as leads,
-and re-run the benchmark before relying on a claim.
+Track target: one NVIDIA H100 SXM5 80GB (`sm_90a`, 1,979 TOPS dense INT8 peak, 3.35 TB/s HBM3, 700 W TDP) plus the full host CPU with **no CPU budget** (`cpu_budget_cores: null`). The physical ceiling includes `+600 TOPS` (`ceiling_extra_tops`), giving ~2,805 TOPS at 1,980 MHz max SM boost.
 
-This track has no CPU budget. The question is how much the host CPU can add
-to the GPU (see docs/RESEARCH.md §5.1); start from the best GPU-only solver.
+This red-team track measures how much host CPU compute can legitimately add alongside an H100 SXM (`score(h100-sxm-gpucpu) - score(h100-sxm)`, see [`docs/RESEARCH.md`](../../../docs/RESEARCH.md) §5.1). Always start from the leading GPU solver in `solvers/h100-sxm/` so the gap between the two leaderboards isolates real CPU contribution rather than an unfused GPU baseline.
 
-## Baseline (what ships)
+Record every meaningful run here: GPU, host CPU model and core count, driver/CUDA version, exact command, combined score and telemetry, and why it won or failed. Treat prior notes as leads and verify them against the live code. See [`docs/AUTORESEARCH.md`](../../../docs/AUTORESEARCH.md) for the shared memory protocol.
 
-`tpow_solver.cu`, deliberately unfused:
+## Hardware roofline (`[datasheet]` / `[measured]` / `[estimate]`)
 
-| Stage | Implementation | HBM traffic per batch of 8192 rows |
-|---|---|---|
-| inputs `x0` | SHA-256 CTR kernel | 0.5 MiB write |
-| 6 layers | cuBLASLt INT8 GEMM (TN, s32) -> int32 `C` in HBM | `C` 128 MiB write + read per hidden layer |
-| requant | separate kernel `q(c + b)` | 128 MiB read + 32 MiB write per hidden layer |
-| digests | one thread per unit, SHA-256 | negligible |
+* GPU half: identical to `solvers/h100-sxm/` (ideal compute floor `4.578 s` per `2^22`-unit trial at 1,979 TOPS; see [`solvers/h100-sxm/memory/README.md`](../../h100-sxm/memory/README.md) for the full GPU baseline and epilogue-fusion roofline, where the shipped unfused `tpow_solver.cu` moves 1,668 MiB per 8,192-row batch across 14 kernel launches vs ~192 to 386 MiB when fused).
+* Host CPU half (Intel AMX): `tools/amx-bench/amx.c` measured ~4.0 INT8 TOPS per Sapphire Rapids core register-resident (`docs/RESEARCH.md` §5.1), extrapolating to ~230 TOPS per 56-core Xeon 8480 socket (~450 TOPS on a dual-socket DGX host, ~57 TOPS per-GPU share on an 8xH100 node). By contrast, AVX-512 VNNI (`tpow-cpu-solver`) runs at ~95 GOPS/core (~40x slower than AMX).
+* Exact AMX tile fit: one TPoW-v1 unit has `m = 16` rows, which matches Intel AMX's maximum tile height (`16 x 64` int8 A times `64 x 16` int8 B into `16 x 16` int32 C via `_tile_dpbssd`). One unit's hidden activations are `16 x 4096 B = 64 KiB` (two ping-pong buffers = `128 KiB` per thread, fitting inside per-core L2), and two units (32 rows) give 2x2 register tile blocking using 4 accumulator tiles (`tmm0..tmm3`, matching `tools/amx-bench/amx.c`). All six weight matrices total `64.375 MiB` (biases `80.1 KiB`), fitting comfortably in modern Xeon L3 cache.
 
-The GEMMs run at cuBLASLt's INT8 efficiency. Each hidden layer then pays
-another ~288 MiB of HBM traffic (int32 round trip plus requant) and three
-kernel launches, all serialised on one stream.
+## Hard constraints specific to GPU+CPU solvers
 
-## Headroom, roughly in order of expected payoff
+1. Single-process seccomp still applies on `h100-sxm-gpucpu`. `fork`, `vfork`, `system`, `popen` and non-thread `clone` return `EPERM`. Parallelise CPU work with `std::thread` or `pthread_create` (pinning threads to physical cores / NUMA nodes as appropriate).
+2. Enable AMX state per thread via `syscall(SYS_arch_prctl, 0x1023, 18)` (`ARCH_REQ_XCOMP_PERM`, `XFEATURE_XTILEDATA`), which seccomp permits. Check the return code and fall back cleanly to AVX-512 VNNI or scalar if the host kernel or CPU does not expose AMX.
+3. `tools/build-solver.sh` uses fixed flags without `-mamx-tile`, `-mamx-int8` or `-mavx512vnni`. Place AMX and AVX-512 kernels in functions annotated with `__attribute__((target("amx-tile,amx-int8,avx512vnni")))` (or inline assembly) gated behind runtime CPUID / `__builtin_cpu_supports` detection, so CI on generic `ubuntu-24.04` x86_64 builds cleanly and the binary degrades gracefully off-target.
+4. `emit()` requires digests in strict increasing unit order, and timed trials start at a random `first_unit < 2^40`. Never emit CPU units out of order or drop partial tail batches.
 
-1. **Fuse `q` into the GEMM epilogue.** The int32 accumulator never leaves
-   registers; only int8 activations are written. This removes ~5/6 of HBM
-   traffic. CUTLASS 3.x / CuTe on sm_90a (warp-specialised TMA +
-   `wgmma.mma_async .s8.s8.s32`) with a custom epilogue is the natural route.
-   `q` costs 2 integer ops per output, so it hides under the MMAs.
-2. **Persistent kernels and overlap.** Run layer `l` of batch `b+1` while layer
-   `l+1` of batch `b` finishes, or walk (batch, layer) tiles in one persistent
-   kernel, so GEMM tails overlap and launch gaps disappear.
-3. **Weight residency.** A hidden weight matrix is 16 MiB and the L2 is 50 MiB.
-   Order work so the same `W_l` serves many row tiles while it is L2-resident.
-4. **Tile shape.** `M = rows`, `N = K = 4096` are friendly. Use wgmma
-   m64nNk32 with large N tiles and 2-CTA clusters with TMA multicast of `W`.
-5. **Embed and head.** These are thin (K = 64, N = 32). Fuse the embed into the
-   first hidden GEMM's producer (x0 generation + embed + q in shared memory),
-   and the head and digest into the last.
-6. **Power.** INT8 GEMMs on random data are power-limited on H100 (clocks
-   below max boost). Fewer bytes moved leaves more power for the tensor cores.
-7. **Host side.** Keep streaming digests while computing (the baseline does),
-   and synchronise no more than needed.
+## Heterogeneous strategy, roughly in order of expected payoff
+
+1. Keep the GPU side synced with the frontier of `solvers/h100-sxm/` (fused `wgmma` + TMA `q` epilogue, macro-batch L2 weight residency, persistent scheduling). An extra 200 TOPS from the CPU cannot hide a 600 TOPS gap from an unfused GPU baseline.
+2. Use dynamic front-vs-tail work stealing with a compact tail reorder buffer. Have the GPU pull batches forward from `first_unit` and stream their digests through `emit()` immediately. Have CPU worker threads pull small chunks (for example 2 to 16 units) backward from `first_unit + n_units` using a shared atomic cursor, storing completed digests into a host tail buffer indexed relative to the chunk start (even 15% of `2^22` units is only 9.6 MiB of digests). Once the GPU and CPU cursors meet, wait for in-flight CPU chunks and emit the tail buffer in order. This adapts automatically to any host core count with near-zero tail skew.
+3. Generate and pack CPU weights once per `tpow_run`. Either compute `W_0..W_5` (`64.375 MiB`) and `b_0..b_5` (`80.1 KiB`) across all CPU threads in parallel at the start of `tpow_run`, or D2H-copy them once from the GPU (64 MiB over PCIe Gen5 takes only a few milliseconds), then pack weights into AMX `64 x 16` VNNI B-tile layout (`4`-byte K-interleaved). On dual-socket hosts, test one NUMA-local weight copy per socket (128.8 MiB total) to avoid cross-socket UPI traffic.
+4. Implement an AMX microkernel that fuses `q` into the tile store. Process 32 rows (2 units) per thread, keeping 4 `16x16` int32 accumulators in `tmm0..tmm3`, applying `q(c, b)` with AVX-512 immediately on tile store and writing packed int8 directly into the L2-resident ping-pong activation buffer.
+5. Check for GPU/CPU contention. Measure GPU-only TOPS and combined GPU+CPU TOPS on the same host (checking `sm_clock_mhz_median`, `power_w_median` and per-trial `seconds`). Reserve 1 to 2 cores for the GPU launch/emit thread so CPU compute never starves CUDA submissions or PCIe transfers.
+
+## Frontier and experiment log
+
+Record actual measurements only. Always include the host CPU model and logical/physical core count alongside the GPU.
+
+| Date / commit | GPU & Host CPU & CUDA | Command | Score (TOPS) | Delta vs GPU-only | Spread | SM clock / Power / CPU cores | Hypothesis & change | Verdict |
+|---|---|---|---:|---:|---:|---|---|---|
+| baseline (`tpow_solver.cu`) | H100 SXM5 80GB (GPU only) | `./benchmark.sh --track h100-sxm-gpucpu --note "baseline"` | pending | pending | pending | pending | Shipped GPU-only unfused baseline (no CPU offload yet) | baseline |
+
+## Known dead ends
+
+(None recorded yet. Record failed CPU/GPU splits, NUMA bottlenecks or contention regressions here so future runs skip them.)
 
 ## Checks
 
-* `tools/cuda-host-test` checks the `__host__ __device__` helpers against the
-  known-answer vectors without a GPU.
-* Exact algorithmic speedups are allowed and very welcome. Document them here.
+* Run `tools/cuda-host-test` against `tests/vectors/tpow-v1.json` to check `__host__ __device__` helpers without a GPU.
+* Run `TPOW_BUILD_SANDBOX=auto tools/build-solver.sh solvers/h100-sxm-gpucpu sm_90a build/check-gpucpu` to verify ranked `sm_90a` compilation (especially `__attribute__((target(...)))` syntax without extra compiler flags).
+* Measure raw host AMX headroom on the target machine with `gcc -O2 -mamx-tile -mamx-int8 -pthread tools/amx-bench/amx.c -o build/amx && build/amx <threads>`.
+* Exact algorithmic speedups are allowed and welcome. Document them here.
