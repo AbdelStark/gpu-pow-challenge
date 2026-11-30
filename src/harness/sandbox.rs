@@ -87,10 +87,7 @@ fn nvidia_nodes(minor: Option<u32>) -> Vec<PathBuf> {
     v
 }
 
-fn env_paths(var: &str) -> Vec<String> {
-    let Ok(val) = std::env::var(var) else {
-        return Vec::new();
-    };
+fn parse_env_paths(var: &str, val: &str) -> Vec<String> {
     let mut out = Vec::new();
     for s in val.split(':').filter(|s| !s.is_empty()) {
         if s.starts_with('/') {
@@ -104,16 +101,21 @@ fn env_paths(var: &str) -> Vec<String> {
     out
 }
 
-/// Read-only binds: the system allow-list, the worker's LD_LIBRARY_PATH dirs
-/// (e.g. a CUDA install under /opt), and operator extras (`TPOW_SANDBOX_RO`,
-/// colon separated, for driver libraries in unusual places).
-fn ro_paths() -> Vec<String> {
-    let mut v: Vec<String> = SYSTEM_RO
-        .iter()
-        .chain(ETC_RO)
-        .map(|s| s.to_string())
-        .collect();
-    v.extend(env_paths("TPOW_WORKER_LD_LIBRARY_PATH"));
+fn env_paths(var: &str) -> Vec<String> {
+    match std::env::var(var) {
+        Ok(val) => parse_env_paths(var, &val),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Extra read-only binds supplied via environment: the worker's
+/// `LD_LIBRARY_PATH` dirs (e.g. a CUDA install under `/opt` or `/tmp`) and
+/// operator extras (`TPOW_SANDBOX_RO`, colon separated, for driver libraries in
+/// unusual places). Mounted after the private `--tmpfs` layers (`/tmp`,
+/// `/dev/shm`, `/run`) so paths staged under them are not shadowed, and before
+/// `TPOW_SANDBOX_HIDE` so hide masks still apply.
+fn extra_ro_paths() -> Vec<String> {
+    let mut v = env_paths("TPOW_WORKER_LD_LIBRARY_PATH");
     v.extend(env_paths("TPOW_SANDBOX_RO"));
     v
 }
@@ -150,28 +152,43 @@ fn base_env(scratch: &Path, gpu_uuid: Option<&str>) -> Vec<(String, String)> {
 
 /// Sandboxed command (bwrap).
 pub fn bwrap_command(bwrap: &Path, spec: &SandboxSpec) -> Command {
-    bwrap_command_with_hide(bwrap, spec, &env_paths("TPOW_SANDBOX_HIDE"))
+    bwrap_command_with_paths(
+        bwrap,
+        spec,
+        &extra_ro_paths(),
+        &env_paths("TPOW_SANDBOX_HIDE"),
+    )
 }
 
-fn bwrap_command_with_hide(bwrap: &Path, spec: &SandboxSpec, hide_list: &[String]) -> Command {
+fn bwrap_command_with_paths(
+    bwrap: &Path,
+    spec: &SandboxSpec,
+    extra_ro: &[String],
+    hide_list: &[String],
+) -> Command {
     let mut c = Command::new(bwrap);
     let scratch = spec.scratch.display().to_string();
     // The new root is an empty tmpfs; only allow-listed host paths appear.
-    let ro = ro_paths();
     let mut bound = Vec::new();
-    for p in &ro {
+    for &p in SYSTEM_RO {
         let path = Path::new(p);
         match std::fs::symlink_metadata(path) {
-            Ok(m) if m.file_type().is_symlink() && SYSTEM_RO.contains(&p.as_str()) => {
+            Ok(m) if m.file_type().is_symlink() => {
                 if let Ok(t) = std::fs::read_link(path) {
                     c.args(["--symlink", &t.display().to_string(), p]);
                 }
             }
             Ok(_) => {
                 c.args(["--ro-bind", p, p]);
-                bound.push(p.clone());
+                bound.push(p.to_string());
             }
             Err(_) => {}
+        }
+    }
+    for &p in ETC_RO {
+        if std::fs::metadata(p).is_ok() {
+            c.args(["--ro-bind", p, p]);
+            bound.push(p.to_string());
         }
     }
     c.args(["--dev", "/dev", "--proc", "/proc"]);
@@ -195,6 +212,27 @@ fn bwrap_command_with_hide(bwrap: &Path, spec: &SandboxSpec, hide_list: &[String
         "--tmpfs",
         "/run",
     ]);
+    // Mount TPOW_WORKER_LD_LIBRARY_PATH and TPOW_SANDBOX_RO after the private
+    // tmpfs layers (matching tools/build-solver.sh) so libraries staged under
+    // /tmp, /dev/shm or /run are not shadowed, and before TPOW_SANDBOX_HIDE so
+    // hide masks still override them.
+    for p in extra_ro {
+        let path = Path::new(p);
+        if path == Path::new("/") || std::fs::canonicalize(path).is_ok_and(|r| r == Path::new("/"))
+        {
+            eprintln!("warning: ignoring {p:?} in sandbox RO paths (refusing to bind host root)");
+            continue;
+        }
+        if SYSTEM_RO.iter().any(|s| Path::new(s) == path)
+            || bound.iter().any(|b| Path::new(b) == path)
+        {
+            continue;
+        }
+        if std::fs::metadata(path).is_ok() {
+            c.args(["--ro-bind", p, p]);
+            bound.push(p.clone());
+        }
+    }
     for hidden in hidden_paths(&bound, hide_list) {
         let hp = Path::new(&hidden);
         if hp.is_dir() {
@@ -261,7 +299,7 @@ mod tests {
             user_namespace: true,
             seccomp_fd: Some(7),
         };
-        let cmd = bwrap_command_with_hide(Path::new("/usr/bin/bwrap"), &spec, &[]);
+        let cmd = bwrap_command_with_paths(Path::new("/usr/bin/bwrap"), &spec, &[], &[]);
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -319,7 +357,7 @@ mod tests {
         };
         // /usr/bin exists as a dir and /usr/bin/env exists as a file on both Linux and macOS.
         let hide = vec!["/usr/bin".to_string(), "/usr/bin/env".to_string()];
-        let cmd = bwrap_command_with_hide(Path::new("/usr/bin/bwrap"), &spec, &hide);
+        let cmd = bwrap_command_with_paths(Path::new("/usr/bin/bwrap"), &spec, &[], &hide);
         let args: Vec<String> = cmd
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
@@ -328,5 +366,104 @@ mod tests {
         assert!(args
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", "/usr/bin/env"]));
+    }
+
+    #[test]
+    fn extra_ro_under_tmp_mounts_after_tmpfs_and_before_hide_and_remount_ro() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let base = PathBuf::from(format!("/tmp/tpow-sandbox-order-{}", std::process::id()));
+        let cuda_lib = base.join(".cuda/lib");
+        let secret_dir = cuda_lib.join("private");
+        let secret_file = cuda_lib.join("secret.key");
+        let _cleanup = Cleanup(base.clone());
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        std::fs::write(&secret_file, b"hidden").unwrap();
+
+        let scratch = base.join("worker-scratch");
+        let solver = scratch.join("solver");
+        let spec = SandboxSpec {
+            solver: &solver,
+            scratch: &scratch,
+            gpu_uuid: None,
+            gpu_minor: None,
+            user_namespace: false,
+            seccomp_fd: None,
+        };
+
+        let cuda_lib_s = cuda_lib.display().to_string();
+        let secret_dir_s = secret_dir.display().to_string();
+        let secret_file_s = secret_file.display().to_string();
+        let scratch_s = scratch.display().to_string();
+
+        let extra_ro = vec![
+            "/".to_string(),
+            "/usr/..".to_string(),
+            cuda_lib_s.clone(),
+            format!("{cuda_lib_s}/"),
+        ];
+        let hide = vec![secret_file_s.clone(), secret_dir_s.clone()];
+        let cmd = bwrap_command_with_paths(Path::new("/usr/bin/bwrap"), &spec, &extra_ro, &hide);
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        let pos = |needle: &[&str]| {
+            args.windows(needle.len())
+                .position(|w| w.iter().map(String::as_str).eq(needle.iter().copied()))
+                .unwrap_or_else(|| panic!("missing {needle:?} in {args:?}"))
+        };
+
+        let usr_pos = pos(&["--ro-bind", "/usr", "/usr"]);
+        let tmp_pos = pos(&["--size", TMP_TMPFS_BYTES, "--tmpfs", "/tmp"]);
+        let shm_pos = pos(&["--size", SHM_TMPFS_BYTES, "--tmpfs", "/dev/shm"]);
+        let run_pos = pos(&["--size", RUN_TMPFS_BYTES, "--tmpfs", "/run"]);
+        let extra_pos = pos(&["--ro-bind", &cuda_lib_s, &cuda_lib_s]);
+        let hide_file_pos = pos(&["--ro-bind", "/dev/null", &secret_file_s]);
+        let hide_dir_pos = pos(&["--size", RUN_TMPFS_BYTES, "--tmpfs", &secret_dir_s]);
+        let scratch_pos = pos(&["--bind", &scratch_s, &scratch_s]);
+        let remount_pos = pos(&["--remount-ro", "/"]);
+
+        assert!(usr_pos < tmp_pos);
+        assert!(tmp_pos < shm_pos);
+        assert!(shm_pos < run_pos);
+        assert!(run_pos < extra_pos);
+        assert!(extra_pos < hide_file_pos);
+        assert!(extra_pos < hide_dir_pos);
+        assert!(hide_file_pos < scratch_pos);
+        assert!(hide_dir_pos < scratch_pos);
+        assert!(scratch_pos < remount_pos);
+
+        // Deduplicated and refuses host root bindings.
+        let extra_count = args
+            .windows(3)
+            .filter(|w| {
+                w[0] == "--ro-bind"
+                    && Path::new(&w[1]) == cuda_lib.as_path()
+                    && Path::new(&w[2]) == cuda_lib.as_path()
+            })
+            .count();
+        assert_eq!(extra_count, 1);
+        for w in args.windows(3) {
+            assert_ne!(w, ["--ro-bind", "/", "/"]);
+            assert_ne!(w, ["--ro-bind", "/usr/..", "/usr/.."]);
+        }
+    }
+
+    #[test]
+    fn parse_env_paths_keeps_absolute_and_drops_relative() {
+        assert_eq!(
+            parse_env_paths(
+                "TPOW_WORKER_LD_LIBRARY_PATH",
+                ":/tmp/cuda/lib:relative/dir:/opt/cuda/lib64::"
+            ),
+            vec!["/tmp/cuda/lib".to_string(), "/opt/cuda/lib64".to_string()]
+        );
     }
 }
