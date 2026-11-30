@@ -49,6 +49,18 @@ worker that exits on its own within 0.5 s of its last byte (watched outside the
 clock) fails the trial, because exiting early could hide CPU time from the
 `/proc` accounting (§6).
 
+The worker is **one process**: threads are allowed, new processes are not. A
+seccomp filter makes `fork`, `vfork` and non-thread `clone` fail with `EPERM`
+(`src/harness/seccomp.rs`). Without it, a worker could hide CPU work in
+children that are reaped without `wait()`, whose time never reaches `/proc`
+(docs/SECURITY-REVIEW.md, H1). `TPOW_ALLOW_FORK=1` lifts the filter for
+debugging; such runs are never official.
+
+`first_unit` is 0 for the conformance run and **uniformly random below 2^40**
+for every timed trial, so solvers must honour it. Valid units are
+`u < 2^64 / (m*e/32)` (2^59 for tpow-v1, SPEC.md §5); `worker/main.cpp` rejects
+anything else.
+
 Contestants implement two C functions (`worker/tpow_solver.h`):
 `tpow_init` (untimed: contexts, allocation, autotuning, warm-up with any seed)
 and `tpow_run` (timed: everything seed-dependent). `emit()` streams digests in
@@ -75,8 +87,11 @@ unit order, so early batches can leave while later ones compute.
   (2 x MACs). It is directly comparable to the datasheet dense INT8 peak, and
   `pct_of_peak_int8_dense` is reported.
 * **Size:** 2^22 units = 9.06e15 ops per trial, about 4.6 s at 100% of H100 peak.
-  This is long enough to reach thermal/power steady state and make pipe and
+  This is long enough to reach power-limit steady state and make pipe and
   launch overheads negligible, and short enough for a 7-trial run in a few minutes.
+  It is a **burst** figure: each trial starts from a cooled GPU, and thermal
+  steady state takes longer. Deployment thresholds should be calibrated from a
+  sustained measurement (docs/SECURITY-REVIEW.md, M1).
 
 ## 4. Seeds and the public beacon
 
@@ -88,7 +103,12 @@ seed_t  = SHA-256("tpow/v1S" || drand_randomness || le64(drand_round) || nonce_t
 * The **harness nonce** makes the seed unpredictable to the worker even if the
   beacon is stale or unavailable.
 * The **drand quicknet** round, fetched best-effort by `benchmark.sh`, makes inputs
-  publicly anchored: nobody, including the organiser, can claim tuned inputs.
+  publicly anchored: anyone can check that the published seeds derive from that
+  round and the published nonces. It does **not** stop the organiser from
+  grinding the private nonce, and the beacon's signature is not verified. Since
+  TPoW's cost is data-oblivious this has negligible effect on timing; a
+  commit-reveal of `H(nonce)` before the beacon round would close it
+  (docs/SECURITY-REVIEW.md, M2).
 * `run.json` publishes the beacon, nonces, seeds and the first audited digests of
   every trial, so anyone can recompute those audits with `tpow-kat digests`.
 
@@ -116,8 +136,9 @@ through power draw, and uniform random bytes are the worst case for power.
 | Power limit | must equal the board default | no capped or raised power |
 | Quiescence | no other compute process, utilisation < 5% before starting | shared-box interference |
 | Thermal gate | wait until ≤ 45 °C (max 180 s) before each trial; recorded | run-to-run comparability |
-| Physical ceiling | reject if TOPS > peak x (max SM clock / reference clock) x 1.03 | an impossible number means a harness bug or an exploit; it goes to human review (cf. KernelGuard's physics-floor rule) |
-| CPU budget | GPU-only tracks: worker tree ≤ 2.0 CPU cores on average in the timed window (utime+stime over the whole process tree from /proc) | keeps the GPU leaderboard a GPU number; the red-team track lifts the cap |
+| Physical ceiling | reject if TOPS > peak x (max SM clock / reference clock) x 1.03 + `ceiling_extra_tops` (host-CPU allowance, 600 on `h100-sxm-gpucpu`) | an impossible number means a harness bug, an exploit or an unaccounted resource; it is held for human review, not ruled incorrect (cf. KernelGuard's physics-floor rule) |
+| CPU budget | GPU-only tracks: worker ≤ 2.0 CPU cores on average in the timed window (utime+stime of the worker's threads from /proc; the worker cannot create processes, §2) | keeps the GPU leaderboard a GPU number; the red-team track lifts the cap |
+| GPU isolation | only the selected GPU's `/dev/nvidia<minor>` is visible; the run aborts if the minor is unknown (`TPOW_GPU_MINOR` overrides); after each trial no worker process may hold a context on another GPU | `CUDA_VISIBLE_DEVICES` alone is advisory |
 | Box lock | `flock /tmp/tpow-gpu-<idx>.lock` around the whole run | serialises GPU jobs on a host (as in `cudafast`) |
 
 **Clocks are deliberately not locked.** An attacker would run at stock
@@ -127,20 +148,38 @@ at 100 ms by `nvidia-smi` and reported per trial.
 
 ## 7. Sandbox (bubblewrap)
 
-* `--ro-bind / /`; fresh `--dev /dev` with **only** `/dev/nvidiactl`,
-  `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools` and the selected `/dev/nvidia<minor>`
-  (`--dev-bind`; a plain bind breaks NVML). `CUDA_VISIBLE_DEVICES=<GPU UUID>`.
+* **Allow-list filesystem**, not the host root (read-only is not confidential:
+  the worker runs as the harness user's uid outside its user namespace). The
+  root is an empty tmpfs, remounted read-only, containing only read-only binds of
+  `/usr`, `/bin`, `/sbin`, `/lib*`, `/sys`, the loader's `/etc` files
+  (`ld.so.cache`, `ld.so.conf*`, `alternatives`, `localtime`, `nsswitch.conf`),
+  the directories in `TPOW_WORKER_LD_LIBRARY_PATH`, and operator extras in
+  `TPOW_SANDBOX_RO`. `TPOW_SANDBOX_HIDE` masks paths inside those binds.
+* Fresh `--dev /dev` with **only** `/dev/nvidiactl`, `/dev/nvidia-uvm`,
+  `/dev/nvidia-uvm-tools` and the selected `/dev/nvidia<minor>` (`--dev-bind`; a
+  plain bind breaks NVML). `CUDA_VISIBLE_DEVICES=<GPU UUID>`.
 * Fresh `--proc` (still exposes `/proc/driver/nvidia`); private tmpfs on `/tmp`,
-  `/dev/shm` and `/run`; `/home`, `/root` and `/var/tmp` masked (`TPOW_SANDBOX_HIDE`).
+  `/dev/shm` and `/run`.
+* Seccomp: no new processes (§2), passed to bwrap as `--seccomp FD`.
 * The solver binary is copied into a private, mode-1777 scratch directory, its only
   writable path and its cwd/HOME/TMPDIR. The directory is wiped after every trial.
 * `--unshare-net --unshare-ipc --unshare-uts --unshare-pid --unshare-cgroup-try`,
   optional `--unshare-user --uid 65534`, `--cap-drop ALL`, `--new-session`,
   `--die-with-parent`, `--clearenv`. The harness also sets `PR_SET_PDEATHSIG`
   and its own process group.
-* Self-test: `tests/harness.rs::sandbox_blocks_escapes` runs an adversarial worker
-  that tries the network, writes to `/etc` and `/usr`, reads the harness's
-  environment and lists `/home`. All must fail.
+* Worker stderr is sanitised (control characters replaced) and capped. In ranked
+  CI, `TPOW_QUIET_WORKER=1` drops it entirely, because the job log may be public
+  and the worker must have no output channel besides its digests.
+* **Compilation is sandboxed too.** `tools/build-solver.sh` runs nvcc inside
+  bubblewrap with no network and only the toolchain, CUTLASS, `worker/` and the
+  solver directory visible (`TPOW_BUILD_SANDBOX=required` in ranked CI): the
+  preprocessor and assembler can otherwise read any host file into the binary
+  (`#include "/abs/path"`, `.incbin`).
+* Self-tests in `tests/harness.rs`: `sandbox_blocks_escapes` (network, writes to
+  `/etc` and `/usr`, the harness's environment, reading `/etc/passwd`, listing
+  `/home`, `/opt`, `/srv`, `/var`, ...), `child_processes_are_blocked`,
+  `quiet_mode_drops_worker_stderr`, `solver_ignoring_first_unit_fails_audit`,
+  `unwritable_output_fails`. All attacks must fail.
 * Some driver/kernel combinations refuse `cuInit` inside unprivileged user
   namespaces. Then set `"sandbox_user_namespace": false` for that host (the other
   isolation layers remain).
@@ -173,6 +212,9 @@ at 100 ms by `nvidia-smi` and reported per trial.
 | Returning before work completes / async DMA into mapped files | Pipe transport; timing stops on receipt |
 | Persistent kernels or daemons across trials | killpg + PID namespace + die-with-parent + fresh worker |
 | Physically impossible numbers | Ceiling check rejects for review |
+| CPU work hidden in auto-reaped child processes (invisible to `/proc`) | Seccomp: workers cannot create processes (SECURITY-REVIEW H1) |
+| Host files read into the binary at build time or by the worker, leaked via logs | Sandboxed build, allow-list run sandbox, quiet stderr in CI (H2, H3) |
+| Workflow script injection via branch names | `${{ }}` only ever passed through `env:` (H4) |
 
 ## 10. Known limitations
 
@@ -183,6 +225,10 @@ at 100 ms by `nvidia-smi` and reported per trial.
   useful through residue (fresh seeds, and the public conformance seed only), but
   operators should not share the box with other tenants.
 * The CPU budget is measured, not enforced by cgroups. It is a post-hoc rejection
-  rule. A cgroup `cpuset` would be a stricter alternative where the runner allows it.
+  rule, sound because workers are single-process (§2). A cgroup `cpuset` or
+  `cpu.max` would add enforcement where the runner allows it.
+* Ranked runners should be **ephemeral** (a fresh VM per job, just-in-time
+  runner registration), so that no long-lived runner credential exists on a
+  host that runs untrusted code.
 * The ranked hardware itself (clocks, cooling, power delivery) varies by a few
   percent between boxes. Ranked runs must use the same dedicated host per track.

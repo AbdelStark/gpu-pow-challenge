@@ -1,9 +1,11 @@
 //! Construction of the sandboxed worker command line.
 //!
-//! Linux: bubblewrap. Read-only root, fresh /dev with only the NVIDIA device
-//! nodes the selected GPU needs, fresh /proc, private /tmp and /dev/shm, no
-//! network, no IPC/UTS/cgroup/pid sharing, all capabilities dropped, cleared
-//! environment, a single writable scratch directory, die-with-parent.
+//! Linux: bubblewrap. An ALLOW-LIST of read-only system paths (not the host
+//! root: read-only is not confidential, see docs/SECURITY-REVIEW.md H3), fresh
+//! /dev with only the NVIDIA device nodes of the selected GPU, fresh /proc,
+//! private /tmp and /dev/shm, no network, no IPC/UTS/cgroup/pid sharing, all
+//! capabilities dropped, cleared environment, a seccomp filter that forbids new
+//! processes (seccomp.rs), a single writable scratch directory, die-with-parent.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -13,10 +15,27 @@ pub struct SandboxSpec<'a> {
     pub scratch: &'a Path,
     /// UUID of the GPU to expose (CUDA_VISIBLE_DEVICES), None for CPU-only runs.
     pub gpu_uuid: Option<&'a str>,
-    /// /dev/nvidia<minor> of the selected GPU; None binds every /dev/nvidia<N>.
+    /// /dev/nvidia<minor> of the selected GPU; None binds no GPU node (fail closed).
     pub gpu_minor: Option<u32>,
     pub user_namespace: bool,
+    /// fd of a compiled seccomp filter for `bwrap --seccomp` (None: no filter).
+    pub seccomp_fd: Option<i32>,
 }
+
+/// System paths visible (read-only) inside the sandbox: the loader, libraries,
+/// toolchain runtime and the NVIDIA user-space driver live under these. Paths
+/// that are symlinks on the host (merged-/usr distros) are recreated as
+/// symlinks. Nothing else of the host filesystem is visible.
+const SYSTEM_RO: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/sys"];
+/// Individual /etc entries the dynamic loader and libc need.
+const ETC_RO: &[&str] = &[
+    "/etc/ld.so.cache",
+    "/etc/ld.so.conf",
+    "/etc/ld.so.conf.d",
+    "/etc/alternatives",
+    "/etc/localtime",
+    "/etc/nsswitch.conf",
+];
 
 pub fn bwrap_path() -> Option<PathBuf> {
     std::env::var_os("PATH").and_then(|p| {
@@ -37,28 +56,41 @@ fn nvidia_nodes(minor: Option<u32>) -> Vec<PathBuf> {
                 v.push(p);
             }
         }
-        None => {
-            if let Ok(rd) = std::fs::read_dir("/dev") {
-                for e in rd.flatten() {
-                    let n = e.file_name().to_string_lossy().to_string();
-                    if n.len() > 6 && n.starts_with("nvidia") && n[6..].chars().all(|c| c.is_ascii_digit()) {
-                        v.push(e.path());
-                    }
-                }
-            }
-        }
+        // Fail closed: without a known minor no GPU node is exposed (binding
+        // every /dev/nvidia<N> would hand the worker all GPUs of the host,
+        // since CUDA_VISIBLE_DEVICES is only advisory). tpow-bench refuses to
+        // start in that case; see docs/SECURITY-REVIEW.md H5.
+        None => {}
     }
     v
 }
 
-/// Host directories masked with an empty tmpfs inside the sandbox
-/// (`TPOW_SANDBOX_HIDE`, colon separated; default `/home:/root:/var/tmp`).
-fn hidden_dirs() -> Vec<String> {
-    std::env::var("TPOW_SANDBOX_HIDE")
-        .unwrap_or_else(|_| "/home:/root:/var/tmp".into())
+fn env_paths(var: &str) -> Vec<String> {
+    std::env::var(var)
+        .unwrap_or_default()
         .split(':')
-        .filter(|s| !s.is_empty())
+        .filter(|s| s.starts_with('/'))
         .map(String::from)
+        .collect()
+}
+
+/// Read-only binds: the system allow-list, the worker's LD_LIBRARY_PATH dirs
+/// (e.g. a CUDA install under /opt), and operator extras (`TPOW_SANDBOX_RO`,
+/// colon separated, for driver libraries in unusual places).
+fn ro_paths() -> Vec<String> {
+    let mut v: Vec<String> = SYSTEM_RO.iter().chain(ETC_RO).map(|s| s.to_string()).collect();
+    v.extend(env_paths("TPOW_WORKER_LD_LIBRARY_PATH"));
+    v.extend(env_paths("TPOW_SANDBOX_RO"));
+    v
+}
+
+/// Paths inside the allow-list to mask with an empty tmpfs (`TPOW_SANDBOX_HIDE`,
+/// colon separated, e.g. a secrets directory under /usr/local). Paths outside
+/// the allow-list are invisible anyway.
+fn hidden_dirs(bound: &[String]) -> Vec<String> {
+    env_paths("TPOW_SANDBOX_HIDE")
+        .into_iter()
+        .filter(|h| bound.iter().any(|b| Path::new(h).starts_with(b)))
         .collect()
 }
 
@@ -85,7 +117,25 @@ fn base_env(scratch: &Path, gpu_uuid: Option<&str>) -> Vec<(String, String)> {
 pub fn bwrap_command(bwrap: &Path, spec: &SandboxSpec) -> Command {
     let mut c = Command::new(bwrap);
     let scratch = spec.scratch.display().to_string();
-    c.args(["--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc"]);
+    // The new root is an empty tmpfs; only allow-listed host paths appear.
+    let ro = ro_paths();
+    let mut bound = Vec::new();
+    for p in &ro {
+        let path = Path::new(p);
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() && SYSTEM_RO.contains(&p.as_str()) => {
+                if let Ok(t) = std::fs::read_link(path) {
+                    c.args(["--symlink", &t.display().to_string(), p]);
+                }
+            }
+            Ok(_) => {
+                c.args(["--ro-bind", p, p]);
+                bound.push(p.clone());
+            }
+            Err(_) => {}
+        }
+    }
+    c.args(["--dev", "/dev", "--proc", "/proc"]);
     if spec.gpu_uuid.is_some() {
         for n in nvidia_nodes(spec.gpu_minor) {
             let s = n.display().to_string();
@@ -93,19 +143,24 @@ pub fn bwrap_command(bwrap: &Path, spec: &SandboxSpec) -> Command {
         }
     }
     c.args(["--tmpfs", "/tmp", "--tmpfs", "/dev/shm", "--tmpfs", "/run"]);
-    // Hide host home directories and runner workspaces from the worker; the
-    // solver binary itself is copied into the scratch dir before launch.
-    for hidden in hidden_dirs() {
-        if Path::new(&hidden).is_dir() && !spec.scratch.starts_with(&hidden) {
+    for hidden in hidden_dirs(&bound) {
+        if Path::new(&hidden).is_dir() {
             c.args(["--tmpfs", &hidden]);
         }
     }
-    c.args(["--bind", &scratch, &scratch, "--chdir", &scratch]);
+    // The solver binary is copied into the scratch dir before launch.
+    c.args(["--bind", &scratch, &scratch]);
+    // The new root is bwrap's tmpfs: make it read-only once every mount point
+    // exists (scratch, /tmp, /dev/shm and /run stay writable mounts of their own).
+    c.args(["--remount-ro", "/", "--chdir", &scratch]);
     c.args(["--unshare-net", "--unshare-ipc", "--unshare-uts", "--unshare-pid", "--unshare-cgroup-try"]);
     if spec.user_namespace {
         c.args(["--unshare-user", "--uid", "65534", "--gid", "65534"]);
     }
     c.args(["--cap-drop", "ALL", "--new-session", "--die-with-parent", "--clearenv"]);
+    if let Some(fd) = spec.seccomp_fd {
+        c.args(["--seccomp", &fd.to_string()]);
+    }
     for (k, v) in base_env(spec.scratch, spec.gpu_uuid) {
         c.args(["--setenv", &k, &v]);
     }

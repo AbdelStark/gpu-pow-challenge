@@ -93,8 +93,11 @@ for l in 0 .. L+1:
 y = x_{L+2}                                  (h bytes)
 ```
 
-Unit `u` (any u64 such that `u*m` does not overflow) consists of rows
-`g = u*m + r` for `r = 0 .. m-1`. Its digest is
+Unit `u` consists of rows `g = u*m + r` for `r = 0 .. m-1`. Units are defined
+for `0 <= u < 2^64 / (m*e/32)` (`2^59` for tpow-v1): every PRG block index of the
+unit, `u*m*e/32 .. (u+1)*m*e/32 - 1`, must fit the 64-bit counter. Larger `u`
+are invalid and implementations must reject them (without this rule the counter
+would wrap and unit `u` would reuse the inputs of unit `u - 2^59`). Its digest is
 
 ```
 D_u = H( "tpow/v1D" || seed[32] || le64(u) || y_{u*m} || y_{u*m+1} || ... || y_{u*m+m-1} )[0..16]
@@ -122,9 +125,13 @@ scoring rules (docs/HARNESS.md). The function itself has no free parameters.
   BF16 runs at half rate, and there are no INT4/FP4 units. Native INT8 is therefore
   the fastest exact path on sm_90. (Other architectures need their own analysis: docs/RESEARCH.md §6.)
 * **Every accumulator bit matters.** `q` multiplies by an odd constant mod 2^32
-  and keeps the top byte. Carries propagate every low bit of `c + b` upward, so
-  computing `c` modulo a smaller power of two or approximately does not
-  determine `q`. The per-column bias removes the zero fixed point and makes the
+  and keeps the top byte. Carries propagate every low bit of `c + b` upward:
+  flipping any single bit of `c + b` changes `q` (no `K*2^k` has a zero top
+  byte), so computing `c` modulo a smaller power of two or approximately does
+  not determine `q`. `q` is not a random function of `c`, though: `K` is a
+  Fibonacci-hashing constant, so `q` is nearly invariant along a 2-D lattice of
+  offsets (e.g. `q(c + 50549, b) = q(c, b)` 99.9% of the time). Exploiting
+  that still needs the exact integer `c`; see docs/SECURITY-REVIEW.md §3.3. The per-column bias removes the zero fixed point and makes the
   activations uniform over int8, so there is no sparsity or structure to exploit.
 * **No layer collapse.** `q` is not linear over the integers, so the product
   `W_2 W_1` cannot be precomputed.

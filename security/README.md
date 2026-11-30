@@ -3,10 +3,11 @@
 Supporting material for [`docs/SECURITY-REVIEW.md`](../docs/SECURITY-REVIEW.md).
 Everything here is CPU-only and needs no GPU.
 
-These are **attack proofs-of-concept against the harness**, kept so that each
-finding can be re-checked after it is fixed. After the fixes in §7 of the
-review, every PoC should be detected or blocked. Turn each into a regression
-test in `tests/harness.rs`.
+These are **attack proofs-of-concept against the harness as it was at the
+review commit**. All of them are blocked by the fixes recorded in §10 of the
+review, and each has a regression test in `tests/harness.rs`. They stay here
+so the fixes can be re-checked: run them against the current tree and they
+must fail.
 
 | Path | Finding | What it shows |
 |---|---|---|

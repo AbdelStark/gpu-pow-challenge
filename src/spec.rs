@@ -109,6 +109,15 @@ impl Params {
             .sum()
     }
 
+    /// Units are valid for `u < unit_limit()`: the first PRG block of unit `u`
+    /// is `u * m * e / 32`, and every block index of the unit must fit in the
+    /// u64 counter (SPEC.md §5). For tpow-v1 this is 2^59. Beyond it the
+    /// counter would wrap and unit `u` would alias unit `u - limit`.
+    pub fn unit_limit(&self) -> u64 {
+        let blocks_per_unit = self.m as u128 * (self.e as u128 / 32);
+        ((1u128 << 64) / blocks_per_unit).min(u64::MAX as u128) as u64
+    }
+
     pub fn ops_per_unit(&self) -> u64 {
         self.m as u64 * self.ops_per_row()
     }
@@ -161,6 +170,8 @@ mod tests {
         assert_eq!(p.ops_per_unit(), 2_160_066_560);
         assert_eq!(p.weight_bytes(), 4096 * 64 + 4 * 4096 * 4096 + 32 * 4096);
         Params::TINY.validate().unwrap();
+        assert_eq!(p.unit_limit(), 1u64 << 59);
+        assert_eq!(Params::TINY.unit_limit(), 1u64 << 61);
     }
 
     #[test]

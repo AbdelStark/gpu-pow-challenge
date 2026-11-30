@@ -21,8 +21,7 @@ fn read_stat(pid: i32) -> Option<(i32, u64)> {
     Some((ppid, t))
 }
 
-/// Total CPU seconds consumed so far by `root` and its live descendants.
-pub fn tree_cpu_seconds(root: i32) -> f64 {
+fn snapshot() -> (HashMap<i32, i32>, HashMap<i32, u64>) {
     let mut parent: HashMap<i32, i32> = HashMap::new();
     let mut ticks: HashMap<i32, u64> = HashMap::new();
     if let Ok(rd) = std::fs::read_dir("/proc") {
@@ -35,23 +34,37 @@ pub fn tree_cpu_seconds(root: i32) -> f64 {
             }
         }
     }
-    let mut total = 0u64;
-    for (&pid, &t) in &ticks {
-        let mut cur = pid;
-        let mut hops = 0;
-        loop {
-            if cur == root {
-                total += t;
-                break;
-            }
-            match parent.get(&cur) {
-                Some(&p) if p > 0 && hops < 64 => {
-                    cur = p;
-                    hops += 1;
-                }
-                _ => break,
-            }
+    (parent, ticks)
+}
+
+fn descends_from(parent: &HashMap<i32, i32>, pid: i32, root: i32) -> bool {
+    let mut cur = pid;
+    for _ in 0..64 {
+        if cur == root {
+            return true;
+        }
+        match parent.get(&cur) {
+            Some(&p) if p > 0 => cur = p,
+            _ => return false,
         }
     }
+    false
+}
+
+/// Total CPU seconds consumed so far by `root` and its live descendants.
+///
+/// NOTE: the time of children that were reaped without `wait()` (SIGCHLD
+/// ignored) is lost to this method. Workers therefore run under a seccomp
+/// filter that forbids creating processes at all (seccomp.rs); threads,
+/// including exited ones, are always counted.
+pub fn tree_cpu_seconds(root: i32) -> f64 {
+    let (parent, ticks) = snapshot();
+    let total: u64 = ticks.iter().filter(|(&pid, _)| descends_from(&parent, pid, root)).map(|(_, &t)| t).sum();
     total as f64 / clk_tck()
+}
+
+/// PIDs (host namespace) of `root` and its live descendants.
+pub fn tree_pids(root: i32) -> std::collections::HashSet<i32> {
+    let (parent, _) = snapshot();
+    parent.keys().copied().filter(|&pid| descends_from(&parent, pid, root)).collect()
 }

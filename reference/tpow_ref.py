@@ -50,8 +50,15 @@ def q(c: np.ndarray, b: np.ndarray) -> np.ndarray:
     return (v >> 24).astype(np.uint8).view(np.int8)
 
 
+def unit_limit(p) -> int:
+    """Units are valid for u < 2^64 / (m*e/32) (SPEC.md §5): 2^59 for tpow-v1."""
+    return (1 << 64) // (p["m"] * p["e"] // 32)
+
+
 def unit_digest(p, seed, layers, unit: int) -> bytes:
     m, e = p["m"], p["e"]
+    if not 0 <= unit < unit_limit(p):
+        raise ValueError(f"unit {unit} outside the domain u < {unit_limit(p)} (SPEC.md §5)")
     x = np.frombuffer(stream_bytes(seed, 0x58000000, unit * m * e // 32, m * e), dtype=np.int8).reshape(m, e)
     for w, b in layers:
         c = x.astype(np.int64) @ w.T  # exact: |c| < 2^31

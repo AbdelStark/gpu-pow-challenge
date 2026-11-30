@@ -98,6 +98,27 @@ pub fn utilization_pct(index: u32) -> Option<f64> {
         .filter(|v| v.is_finite())
 }
 
+/// Parse `nvidia-smi --query-compute-apps=pid,gpu_uuid --format=csv,noheader`
+/// and return `pid@uuid` for every process in `pids` with a context on a GPU
+/// other than `selected_uuid`.
+pub fn parse_foreign_contexts(csv: &str, pids: &std::collections::HashSet<i32>, selected_uuid: &str) -> Vec<String> {
+    csv.lines()
+        .filter_map(|l| {
+            let (pid, uuid) = l.split_once(',')?;
+            let pid: i32 = pid.trim().parse().ok()?;
+            let uuid = uuid.trim();
+            (pids.contains(&pid) && uuid != selected_uuid).then(|| format!("pid {pid} on {uuid}"))
+        })
+        .collect()
+}
+
+/// Contexts held by `pids` on GPUs other than `selected_uuid`, across ALL GPUs
+/// of the host (defence in depth behind the device-node isolation, H5).
+pub fn foreign_contexts(pids: &std::collections::HashSet<i32>, selected_uuid: &str) -> Result<Vec<String>, String> {
+    let out = smi(&["--query-compute-apps=pid,gpu_uuid", "--format=csv,noheader"])?;
+    Ok(parse_foreign_contexts(&out, pids, selected_uuid))
+}
+
 /// Wait until no foreign compute process is on the GPU and utilisation is low.
 pub fn wait_quiescent(index: u32, max_wait: Duration) -> Result<(), String> {
     let t = Instant::now();
@@ -207,5 +228,19 @@ impl Sampler {
             utilization_pct_mean: super::stats::mean(&ut),
             throttle_reasons_or: format!("{reasons:#018x}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn foreign_context_parsing() {
+        let csv = "1234, GPU-aaaa\n1234, GPU-bbbb\n999, GPU-cccc\nNo running processes found\n";
+        let pids: std::collections::HashSet<i32> = [1234].into_iter().collect();
+        assert_eq!(parse_foreign_contexts(csv, &pids, "GPU-aaaa"), vec!["pid 1234 on GPU-bbbb".to_string()]);
+        assert!(parse_foreign_contexts(csv, &pids, "GPU-bbbb").len() == 1);
+        assert!(parse_foreign_contexts("", &pids, "GPU-aaaa").is_empty());
     }
 }

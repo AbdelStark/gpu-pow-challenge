@@ -1,7 +1,8 @@
 # TPoW-v1 security review (pre-launch red team, pass 1)
 
 **Date:** 2026-11-30 · **Scope:** commit `31d5700` (SPEC.md, `src/`, `worker/`,
-`tools/`, `.github/workflows/`, leaderboards) · **Status:** findings open, nothing fixed yet.
+`tools/`, `.github/workflows/`, leaderboards) · **Status:** H1–H7, S1, S2, S3-doc, I3, I4
+fixed and verified (§10); M1 and M3 are open process decisions; GPU-side checks pending ranked hardware.
 
 This is the first adversarial pass over TPoW-v1 before the optimisation
 challenge opens to the community. It asks two separate questions:
@@ -48,21 +49,21 @@ inference.
 small, local changes (§7). Separately, before using the leaderboard number as
 a deployment threshold, decide the burst-vs-sustained question (M1).
 
-| ID | Severity | Area | Title | Evidence |
-|---|---|---|---|---|
-| H1 | **High** | harness | CPU budget bypassed by auto-reaped child processes | [confirmed] E2E, unsandboxed and under bwrap |
-| H2 | **High** | CI | Untrusted solver compiled unsandboxed on the ranked runner; `.incbin` embeds any host file | [confirmed] g++ |
-| H3 | **High** | sandbox | Worker can read the whole host FS except `/home:/root:/var/tmp`; stderr goes to the CI log | [confirmed] real bwrap + tpow-bench |
-| H4 | Medium | CI | `${{ github.ref_name }}` interpolated into a bash `run:` on the self-hosted runner | [confirmed] rendering |
-| H5 | Medium | sandbox | Unknown GPU minor ⇒ every `/dev/nvidiaN` is bound (fail-open); `CUDA_VISIBLE_DEVICES` is advisory | [code review] |
-| H6 | Low/Med | harness | Physical ceiling ignores host CPU (gpucpu track) and non-tensor INT8 paths | [code review] + [estimate] |
-| S1 | Low (challenge) / Med (deployment) | spec | PRG counter overflow: unit `u` and `u + 2^59` have identical inputs; Rust wraps, Python crashes | [confirmed] |
-| S2 | Low | harness | `first_unit` is always 0; the ABI path for other ranges is never exercised | [code review] |
-| M1 | Medium | method | Bound is a ~4.6 s cold-start burst; deployment runs hot and sustained | [estimate] |
-| M2 | Low | method | Organiser can grind the private nonce; drand is not verified; doc overclaims | [code review] |
-| M3 | Low | method | Best-of-N submissions inflate the published bound by noise | [estimate] |
-| H7 | Low | harness | Harness exits `OK` when it cannot write `score.json` | [confirmed] |
-| I1–I6 | Info | various | See §6 | — |
+| ID | Severity | Area | Title | Evidence | Status (§10) |
+|---|---|---|---|---|---|
+| H1 | **High** | harness | CPU budget bypassed by auto-reaped child processes | [confirmed] E2E, unsandboxed and under bwrap | **Fixed**: seccomp, no new processes |
+| H2 | **High** | CI | Untrusted solver compiled unsandboxed on the ranked runner; `.incbin` embeds any host file | [confirmed] g++ | **Fixed**: sandboxed build (ephemeral runners: operator action) |
+| H3 | **High** | sandbox | Worker can read the whole host FS except `/home:/root:/var/tmp`; stderr goes to the CI log | [confirmed] real bwrap + tpow-bench | **Fixed**: allow-list FS, quiet stderr in CI |
+| H4 | Medium | CI | `${{ github.ref_name }}` interpolated into a bash `run:` on the self-hosted runner | [confirmed] rendering | **Fixed**: `env:` |
+| H5 | Medium | sandbox | Unknown GPU minor ⇒ every `/dev/nvidiaN` is bound (fail-open); `CUDA_VISIBLE_DEVICES` is advisory | [code review] | **Fixed**: fail closed + context check (needs GPU validation) |
+| H6 | Low/Med | harness | Physical ceiling ignores host CPU (gpucpu track) and non-tensor INT8 paths | [code review] + [estimate] | **Fixed**: `ceiling_extra_tops`, review wording |
+| S1 | Low (challenge) / Med (deployment) | spec | PRG counter overflow: unit `u` and `u + 2^59` have identical inputs; Rust wraps, Python crashes | [confirmed] | **Fixed**: domain `u < 2^59` everywhere |
+| S2 | Low | harness | `first_unit` is always 0; the ABI path for other ranges is never exercised | [code review] | **Fixed**: random per trial |
+| M1 | Medium | method | Bound is a ~4.6 s cold-start burst; deployment runs hot and sustained | [estimate] | Open (process decision); documented |
+| M2 | Low | method | Organiser can grind the private nonce; drand is not verified; doc overclaims | [code review] | Doc corrected; commit-reveal open |
+| M3 | Low | method | Best-of-N submissions inflate the published bound by noise | [estimate] | Open (process decision) |
+| H7 | Low | harness | Harness exits `OK` when it cannot write `score.json` | [confirmed] | **Fixed** |
+| I1–I6 | Info | various | See §6 | — | I3, I4 fixed |
 
 ---
 
@@ -681,3 +682,44 @@ the Python reference raises `struct.error` on the same units).
     preprocessing (the 2^26-row reuse of W);
   * whether any future GPU (or the ranked tracks' host CPU) offers an exact
     narrow format that changes §3.2's table.
+
+---
+
+## 10. Remediation status
+
+Fixes landed together with regression tests built from the PoCs. Each new or
+extended test was run against the **unfixed** harness (a worktree at the
+review commit with only the tests and adversarial worker swapped in): all five
+failed there, and all pass on the fixed tree. `cargo test --release --locked`:
+15 unit tests and 13 harness tests pass.
+
+| ID | Change | Verification |
+|---|---|---|
+| H1 | `src/harness/seccomp.rs`: a classic-BPF filter that makes `fork`, `vfork` and non-thread `clone` fail with `EPERM`, returns `ENOSYS` for `clone3` (glibc falls back to `clone`, so threads still work), and rejects foreign-arch and x32 syscalls. It is passed to bwrap as `--seccomp FD`, or installed in `pre_exec` when unsandboxed. `TPOW_ALLOW_FORK=1` disables it and makes the run unofficial. Rejected alternative: cgroup accounting (validated as correct in §4, 6.01 vs 3.00 CPU-s), because it depends on the runner's cgroup delegation; it remains a good addition for enforcement. | Test `child_processes_are_blocked` (with and without bwrap). The original PoC `security/poc/run_cpu_budget_bypass.sh` now ends in `FAILED: worker exited before READY` in both modes. Unit test `filter_blocks_processes_but_not_threads`. |
+| H2 | `tools/build-solver.sh` compiles inside bwrap: `--unshare-all`, read-only system dirs plus CUDA, CUTLASS, `worker/` and the solver dir, output to a private directory copied out afterwards. `TPOW_BUILD_SANDBOX=required` in ranked CI and in CI's compile step. | With an nvcc stand-in forwarding to g++: a benign solver builds; `.incbin "/etc/passwd"` and `.incbin "<repo>/.git/config"` fail with `file not found`; with `TPOW_BUILD_SANDBOX=off` the control embeds `/etc/passwd`. Real nvcc is exercised by CI's compile step. |
+| H3 | `sandbox.rs`: an empty, read-only root with an allow-list of system paths (HARNESS.md §7) instead of `--ro-bind / /`. Worker stderr is sanitised, and `TPOW_QUIET_WORKER=1` (set in ranked CI) drops it. | `sandbox_blocks_escapes` now also requires that `/etc/passwd`, `/etc/hostname`, `/opt`, `/srv`, `/var`, `/mnt` and `/media` are invisible. A fork-free static reader through the real harness reports the planted `/srv/actions-runner/.credentials_rsaparams` as `(not visible)`. Tests `quiet_mode_drops_worker_stderr` and `stderr_lines_are_sanitized`. |
+| H4 | `benchmark-gpu.yml`: `NOTE: ${{ github.ref_name }}@${{ github.sha }}` is passed via `env:`. No `${{ }}` remains in any `run:` script. | `grep` over `.github/workflows/`. |
+| H5 | `nvidia_nodes(None)` binds no GPU node. `tpow-bench` aborts under the sandbox when the minor is unknown (`TPOW_GPU_MINOR` overrides). After each trial, `nvidia-smi --query-compute-apps` across all GPUs must show no worker-tree PID on another GPU. | Unit test `foreign_context_parsing`. **Needs a run on GPU hardware** (§9). |
+| H6 | `gpu.ceiling_extra_tops` (600 on `h100-sxm-gpucpu`). The failure message says "held for human review". | Builds; config loads. |
+| H7 | `tpow-bench` creates `--out-dir`, and fails when `score.json` cannot be written. | Test `unwritable_output_fails`. |
+| S1 | SPEC §5 domain `u < 2^64/(m·e/32)`; `Params::unit_limit()`; `Model::input_rows`, `reference/tpow_ref.py` and the protected `worker/main.cpp` reject units outside it. KATs are unchanged (all inside the domain). | Unit test `last_valid_unit_works_and_first_invalid_is_rejected`. Rust and Python agree at the last valid tpow-tiny unit (`67a2e925…`), now a CI step. `worker/main.cpp`, compiled with a stub solver, accepts `[2^59−2, 2^59)` and rejects `[2^59−1, 2^59+1)`, `2^59` and `2^64−1`. |
+| S2 | Timed trials use `first_unit = below(2^40)`, recorded in `run.json`; audit samples record absolute units. | Test `solver_ignoring_first_unit_fails_audit`. The three baseline CUDA solvers use 64-bit unit and row arithmetic (reviewed). |
+| Docs | HARNESS §2, §3, §4, §6, §7, §9, §10; SPEC §5, §7; RESEARCH §5.1, §6.1; README. | — |
+
+**Still open**
+
+* **M1:** publish a sustained-mode figure (e.g. 10 × 60 s, no thermal gate)
+  for leaders and calibrate deployment thresholds from it.
+* **M3:** require confirmed re-runs for the leaderboard head.
+* **M2:** commit-reveal of the nonce, plus drand signature verification, if
+  the "publicly anchored" claim is wanted.
+* **Operator actions:**
+  * ephemeral, just-in-time-registered GPU runners;
+  * `kernel.apparmor_restrict_unprivileged_userns=0` (or a setuid bwrap) so
+    that the required build sandbox works;
+  * a ranked dry run with the baseline solver, to confirm that the seccomp
+    filter, the allow-list (driver libraries under `/usr`, otherwise add them
+    to `TPOW_SANDBOX_RO`) and the GPU-context check all work with a real CUDA
+    stack;
+  * re-measure AMX on the ranked host to size `ceiling_extra_tops`.
+
