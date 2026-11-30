@@ -4,7 +4,7 @@
   "tracks": [
     {
       "name": "h100-sxm",
-      "description": "TPoW-v1 GPU proof of work on one NVIDIA H100 SXM5 80GB (stock 700 W). Compute 2^22 unit digests of a seeded pseudorandom int8 MLP (d=4096, 4 hidden layers; dense INT8 GEMM with exact int32 accumulation) as fast as possible. The seed is revealed only after the worker is ready, timing is external, and outputs are audited on the CPU against the reference. GPU-only: at most 2 CPU cores on average. Edit solvers/h100-sxm. Score: median verified effective INT8 TOPS over 5 measured trials (higher is better).",
+      "description": "TPoW-v1 GPU proof of work on one NVIDIA H100 SXM5 80GB (stock 700 W). Compute 2^22 unit digests of a seeded pseudorandom int8 MLP (d=4096, 4 hidden layers; dense INT8 GEMM with exact int32 accumulation; bit-exact, no tolerance) as fast as possible. Fresh sandboxed single-process worker per trial (threads allowed, no fork); private seed and random first_unit < 2^40 are revealed only after READY; timing is external; 1,024 random interior units plus endpoints are audited on the CPU per trial. GPU-only: at most 2 CPU cores on average. Edit solvers/h100-sxm. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
       "category": "cuda",
       "direction": "+",
       "editablePaths": ["solvers/h100-sxm"],
@@ -21,7 +21,7 @@
     },
     {
       "name": "h200-sxm",
-      "description": "TPoW-v1 GPU proof of work on one NVIDIA H200 SXM 141GB (stock 700 W). Same function, rules and scoring as h100-sxm. Edit solvers/h200-sxm. Score: median verified effective INT8 TOPS over 5 measured trials (higher is better).",
+      "description": "TPoW-v1 GPU proof of work on one NVIDIA H200 SXM 141GB (stock 700 W). Same bit-exact function, single-process sandbox, random first_unit < 2^40, 2-CPU-core budget, CPU audits, and scoring as h100-sxm. Edit solvers/h200-sxm. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
       "category": "cuda",
       "direction": "+",
       "editablePaths": ["solvers/h200-sxm"],
@@ -38,7 +38,7 @@
     },
     {
       "name": "h100-sxm-gpucpu",
-      "description": "RED TEAM: TPoW-v1 on one H100 SXM5 with the whole host CPU available (no CPU budget). How much can the CPU next to the GPU add? The gap to the h100-sxm track is the published answer. Edit solvers/h100-sxm-gpucpu. Score: median verified effective INT8 TOPS (higher is better).",
+      "description": "RED TEAM: TPoW-v1 on one H100 SXM5 80GB with the whole host CPU available (no CPU core budget; single-process worker, so use threads rather than fork). Measures how much a host CPU next to the GPU can add; the gap to h100-sxm is the published answer. Same bit-exact function, random first_unit < 2^40, and CPU audits as h100-sxm. Edit solvers/h100-sxm-gpucpu. Score: median verified effective INT8 TOPS over 5 measured trials after 2 warm-up trials (higher is better).",
       "category": "cuda",
       "direction": "+",
       "editablePaths": ["solvers/h100-sxm-gpucpu"],

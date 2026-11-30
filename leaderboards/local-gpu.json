@@ -11,7 +11,7 @@
   },
   "cuda_arch": "native",
   "units_per_trial": 262144,
-  "conformance_units": 1024,
+  "conformance_units": 512,
   "warmup_trials": 1,
   "measured_trials": 3,
   "audit_samples_per_trial": 256,

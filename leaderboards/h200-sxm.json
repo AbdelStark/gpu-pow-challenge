@@ -7,6 +7,7 @@
       "H200"
     ],
     "name_must_not_contain": [
+      "PCIe",
       "NVL"
     ],
     "peak_int8_dense_tops": 1979.0,

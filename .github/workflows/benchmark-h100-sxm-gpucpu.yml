@@ -5,7 +5,6 @@ on:
 
 permissions:
   contents: read
-  actions: read
 
 concurrency:
   group: benchmark-h100-sxm-gpucpu-${{ github.ref }}
@@ -16,5 +15,7 @@ jobs:
     uses: ./.github/workflows/benchmark-gpu.yml
     with:
       track: h100-sxm-gpucpu
-      # Dedicated, otherwise idle GPU host. benchmark.sh also takes a box-wide GPU lock.
+      # Shares the dedicated H100 SXM host label with h100-sxm: run only one
+      # runner agent on the physical box so full-host CPU load never overlaps a
+      # GPU-only h100-sxm run. benchmark.sh also takes a GPU flock.
       runs_on: '["self-hosted", "linux", "x64", "tpow-h100-sxm"]'
