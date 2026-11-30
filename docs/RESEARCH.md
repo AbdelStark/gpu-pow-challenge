@@ -86,17 +86,18 @@ On H100 and H200 SXM5, 132 SMs carry 4 tensor cores each (`528` tensor cores tot
 
 H100 SXM5 and H200 SXM share identical compute and L2 geometry, differing in HBM bandwidth (`3.35` vs `4.8 TB/s`) and capacity (`80` vs `141 GB`). Their INT8 compute-to-bandwidth ridge points are `591 ops/B` (H100) and `412 ops/B` (H200). For one `4096 x 4096` hidden layer over `M` rows, a fused kernel reads `X` and `W` and writes `int8` `X'` (`AI = 2 * M * 4096^2 / (2 * M * 4096 + 4096^2)`): at `M = 8,192`, fused arithmetic intensity is `3,277 ops/B` (approaching `4,096 ops/B` for large `M`), far above both ridge points. By contrast, the shipped unfused baseline writes `int32` `C` to HBM and reads it back in a separate requant kernel (`10 * M * 4096 + 4096^2` bytes), pulling intensity down to `780 ops/B` at `M = 8,192` (`security/analysis/audit_and_bounds.out`). The four hidden weight matrices total `64 MiB`, exceeding the `50 MiB` L2, so large macro-batches keep `W_l` L2-resident across row tiles. H200 should therefore pull ahead on the unfused baseline while fully fused `wgmma` kernels should converge on both tracks.
 
-Reaching Hopper's INT8 peak requires warpgroup-level `wgmma.mma_async` (`m64nNk32`, `.s8`/`.u8` into `.s32`). Hopper microbenchmarks on H800 (arXiv:2402.13499) reach `95.7%` of INT8 peak using `wgmma m64n256k32` under synthetic low-toggle inputs, versus ~`65%` with legacy `mma.sync`. Random uniform `int8` operands maximise CMOS bit-toggle rate and draw up to ~`100 W` more than zeroed inputs, holding sustained SM clocks below the `1,980 MHz` boost ceiling at the `700 W` board TDP. The harness leaves clocks at stock boost behaviour and records SM clock, power, temperature and clock event reasons on every trial.
+Reaching Hopper's INT8 peak requires warpgroup-level `wgmma.mma_async` (`m64nNk32`, `.s8`/`.u8` into `.s32`). Hopper microbenchmarks on H800 (arXiv:2402.13499) reach `95.7%` of INT8 peak using `wgmma m64n256k32` under synthetic low-toggle inputs, versus ~`65%` with legacy `mma.sync`. Random uniform `int8` operands maximise CMOS bit-toggle rate and draw up to ~`100 W` more than zeroed inputs, holding sustained SM clocks below the `1,980 MHz` boost ceiling at the `700 W` board TDP. Live runs on a Lucid `NVIDIA H100 80GB HBM3` (driver `580.173.02`, CUDA `12.8.1`, commit `fa32f17`) confirm this even on the shipped unfused cuBLASLt baseline, which reaches `850.7 TOPS` (`43.0%` of peak, `10.65 s`/trial; `h100-sxm-gpucpu` `850.3 TOPS`) and already triggers `SW Power Cap` (`0x4`) on every trial, drawing `652.9 W` median (`705.3 W` peak) at a `1,715 MHz` median SM clock `[measured]`. The harness leaves clocks at stock boost behaviour and records SM clock, power, temperature and clock event reasons on every trial.
 
 Hopper INT8 accumulation (`.s32`) is exact modulo `2^32` and never overflows under `|c| <= 2^26`. Hopper FP8 tensor cores accumulate internally at roughly 14 bits of mantissa precision (DeepSeek-V3 technical report, arXiv:2412.19437), causing up to ~2% relative drift on `K = 4096` unless partial sums are periodically promoted to FP32 on CUDA cores. Neither `s4`/`u4` nor `b1` is supported in Hopper `wgmma.mma_async`. On `sm_90`, cuBLASLt INT8 requires the TN layout (`A` transposed, `B` non-transposed), leading dimensions divisible by 4, and plain layouts (COL32 orders belong to Turing and Ampere).
 
 ### 5.1 GPU vs CPU and outsourcing hardware economics
 
-Our single-core benchmark (`tools/amx-bench/amx.c`, Sapphire Rapids Xeon at 2.1 GHz `[measured]`) reaches `4.0-4.5 INT8 TOPS` on one core with register-resident tiles (~`2,048 ops/cycle`, matching Intel's datasheet). Extrapolating across host CPUs and alternative GPUs `[datasheet/estimate]`:
+Our AMX microbenchmark (`tools/amx-bench/amx.c`) reaches `4.0-4.5 INT8 TOPS` on one 2.1 GHz Sapphire Rapids core (~`2,048 ops/cycle`, matching Intel's datasheet), and on the Lucid H100 node (`2 x 56-core Intel Xeon Platinum 8480CL`) measures `6.66 TOPS` on 1 thread and `53.2 TOPS` across 16 threads (`3.32 TOPS/thread` inside a 16-CPU Slurm cgroup) `[measured]`. Extrapolating across host CPUs and alternative GPUs `[datasheet/estimate]`:
 
 | Device | Dense INT8 peak | Stock TDP | Ratio vs one H100 SXM |
 |---|---:|---:|---|
-| 1 Sapphire Rapids core (AMX) | ~4.0 TOPS `[measured]` | n/a | 1 / 500 |
+| 1 Sapphire Rapids core (AMX, 2.1 GHz ref) | ~4.0 TOPS `[measured]` | n/a | 1 / 500 |
+| Xeon Platinum 8480CL (AMX, 1T / 16T cgroup) | 6.66 / 53.2 TOPS (3.32/thread) `[measured]` | n/a | 1 / 297 (1T), 2.7% (16T) |
 | 56-core Xeon 8480 socket (DGX H100 host) | ~230 TOPS `[estimate]` | 350 W | ~1 / 9 |
 | 2-socket DGX H100 host, per-GPU share (1/8) | ~57 TOPS `[estimate]` | ~88 W/GPU | ~2.9% |
 | 128-core Xeon 6980P socket | ~520 TOPS `[estimate]` | 500 W | ~1 / 4 |
@@ -108,7 +109,7 @@ Our single-core benchmark (`tools/amx-bench/amx.c`, Sapphire Rapids Xeon at 2.1 
 
 No pure function is cheap only on an H100 and orders of magnitude harder on every other silicon device. Three consumer RTX 4090s or L40S cards match an H100's dense INT8 rate at a fraction of H100 capital cost, a B200 runs at more than twice H100 speed, and a dual-socket Xeon host carries roughly `450 TOPS` of register-resident AMX peak (~`22.6%` of one H100). Outsourcing filler work to cheaper GPUs, host CPUs or an INT8 systolic ASIC while the declared H100 trains must be blocked at the protocol layer via chip binding (§8), not assumed away by the function.
 
-Within the benchmark itself, `h100-sxm-gpucpu` measures how much a real host CPU adds alongside one H100, while GPU-only tracks cap the worker at 2.0 average CPU cores (<= `8 AMX TOPS`, `0.4%` of H100 peak). That budget is enforced by a seccomp filter forbidding child processes on every track (`docs/SECURITY-REVIEW.md`, H1).
+Within the benchmark itself, `h100-sxm-gpucpu` measures how much a real host CPU adds alongside one H100, while GPU-only tracks cap the worker at 2.0 average CPU cores (<= `8-13 AMX TOPS`, `0.4-0.7%` of H100 peak). That budget is enforced by a seccomp filter forbidding child processes on every track (`docs/SECURITY-REVIEW.md`, H1).
 
 ## 6. The TPoW-v1 construction
 

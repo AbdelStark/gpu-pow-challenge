@@ -2,7 +2,7 @@
 
 Write the fastest bit-exact GPU implementation of TPoW-v1, a fixed proof-of-work function built from dense INT8 tensor-core GEMMs. Scores are verified effective INT8 TOPS on dedicated leaderboards for H100 SXM, H200 SXM and an H100 SXM + host CPU red-team track.
 
-This is a Lucid x Yukon collaborative autoresearch challenge. Status: pre-launch. The specification, trusted harness and reference implementations are complete; baseline numbers on dedicated H100 and H200 hardware are pending the first ranked run.
+This is a Lucid x Yukon collaborative autoresearch challenge. Status: pre-launch. The specification, trusted harness and reference implementations are complete, and untouched H100 SXM baselines are measured on Lucid hardware (`850.714 TOPS`, `42.99%` of peak on `h100-sxm`; `850.279 TOPS`, `42.97%` on `h100-sxm-gpucpu`; `NVIDIA H100 80GB HBM3`, driver `580.173.02`, CUDA `12.8.1`, commit `fa32f17`). The H200 SXM baseline awaits H200 hardware.
 
 ## Why this matters
 
@@ -67,9 +67,10 @@ Ranked trials are ~4.6 s cold-start bursts (cooled to `<= 45 C` before each tria
 | Implementation | Hardware | Effective INT8 TOPS |
 |---|---|---|
 | H100 SXM / H200 SXM dense INT8 datasheet peak (1,830 MHz ref) | H100 SXM5 / H200 SXM | 1,979 (ceiling ~2,205 at 1,980 MHz boost) |
-| Shipped baseline (cuBLASLt + separate requant kernels) | H100 SXM / H200 SXM | not yet measured on ranked hardware |
+| Shipped baseline (cuBLASLt + separate requant kernels) | H100 SXM (`h100-sxm` / `h100-sxm-gpucpu`) | 850.7 (`43.0%` peak) / 850.3 (`43.0%`) |
+| Shipped baseline (cuBLASLt + separate requant kernels) | H200 SXM | pending H200 hardware |
 | CPU reference (`tpow-cpu-solver`, AVX-512 VNNI) | 4 vCPU Xeon | 0.38 |
-| Intel AMX register-resident peak (`tools/amx-bench`) | 1 Xeon core | ~4 |
+| Intel AMX register-resident peak (`tools/amx-bench`) | Xeon Platinum 8480CL (1T / 16T) | 6.66 / 53.2 (`3.32`/thread; ~4 at 2.1 GHz) |
 
 The shipped baseline writes a 128 MiB int32 matrix to HBM and reads it back for every hidden and embed layer. Fusing `q` into a Hopper `wgmma` + TMA epilogue removes 76% to 80% of hidden-layer HBM traffic. Exact roofline breakdowns are in [`solvers/h100-sxm/memory/README.md`](solvers/h100-sxm/memory/README.md), [`solvers/h200-sxm/memory/README.md`](solvers/h200-sxm/memory/README.md) and [`solvers/h100-sxm-gpucpu/memory/README.md`](solvers/h100-sxm-gpucpu/memory/README.md).
 
