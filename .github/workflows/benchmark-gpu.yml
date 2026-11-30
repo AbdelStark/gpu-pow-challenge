@@ -100,10 +100,18 @@ jobs:
         shell: bash
         run: ./setup.sh --track "$TRACK"
 
+      # Never interpolate ${{ }} expressions into run: scripts: a branch name may
+      # contain shell syntax (docs/SECURITY-REVIEW.md H4). Pass them via env.
+      # Worker stderr is dropped (it could carry host data into public logs, H3)
+      # and the untrusted solver is compiled inside bubblewrap (H2).
       - name: Benchmark
         working-directory: trusted
         shell: bash
-        run: ./benchmark.sh --track "$TRACK" --note "${{ github.ref_name }}@${{ github.sha }}"
+        env:
+          NOTE: ${{ github.ref_name }}@${{ github.sha }}
+          TPOW_QUIET_WORKER: "1"
+          TPOW_BUILD_SANDBOX: required
+        run: ./benchmark.sh --track "$TRACK" --note "$NOTE"
 
       - name: Report score
         id: score

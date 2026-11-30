@@ -152,7 +152,10 @@ cheap only on the declared chip.** The real threat is outsourcing the filler
 to a cheaper device while the declared GPU trains, and that has to be closed
 by binding the work to the chip (§8). The red-team track `h100-sxm-gpucpu`
 measures exactly how much a host CPU adds, and the GPU-only tracks cap the
-worker at 2 CPU cores (≈8 AMX TOPS, ≤0.4% of an H100).
+worker at 2 CPU cores (≈8 AMX TOPS, ≤0.4% of an H100). The cap is sound only
+because workers cannot create processes; without that, a whole DGX host CPU
+(≈450 TOPS of AMX, ~20% of an H100) could be hidden from it
+(docs/SECURITY-REVIEW.md, H1).
 
 ## 6. The TPoW-v1 construction, element by element
 
@@ -180,7 +183,7 @@ unit = 16 rows; digest = SHA-256(prefix || seed || u || y_rows)[0..16]
 
 | Attack | Status in v1 |
 |---|---|
-| Strassen / Winograd / any bilinear algorithm with operand sums | Sums leave int8. One Strassen level needs int9 operands, so splitting operands (2-4x the GEMMs) costs more than the 12.5% saved. Not profitable on Hopper. |
+| Strassen / Winograd / any bilinear algorithm with operand sums | Sums leave int8: ≥ 25% of `a ± b` overflow any 256-value window. One Strassen level with split operands costs 2.5x the work, and 1.69x even with the overflow parts on 2:4-sparse tensor cores, against the 0.875x it would need. Not profitable on Hopper (docs/SECURITY-REVIEW.md §3.2). |
 | Winograd 1968 inner-product trick | Same: needs `x + y` sums |
 | 2:4 structured sparsity (2x tensor rate) | A dense matrix = sum of two 2:4-sparse matrices, so there is no net gain |
 | FP8 / BF16 / int4-digit decomposition | Hopper: FP8 = INT8 rate and needs 2 digits per operand (4 GEMMs); BF16 is half rate; no INT4. All are slower |

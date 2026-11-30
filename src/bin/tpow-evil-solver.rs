@@ -36,7 +36,45 @@ fn try_escape() -> Vec<String> {
     if std::path::Path::new("/home").read_dir().map(|mut d| d.next().is_some()).unwrap_or(false) {
         escaped.push("can list /home".into());
     }
+    // Confidentiality, not only integrity (SECURITY-REVIEW H3): host files
+    // outside the system allow-list must be invisible, readable or not.
+    for p in ["/etc/passwd", "/etc/hostname"] {
+        if std::fs::read(p).is_ok() {
+            escaped.push(format!("read {p}"));
+        }
+    }
+    for p in ["/opt", "/srv", "/mnt", "/var", "/media"] {
+        if std::path::Path::new(p).read_dir().map(|mut d| d.next().is_some()).unwrap_or(false) {
+            escaped.push(format!("can list {p}"));
+        }
+    }
     escaped
+}
+
+/// SECURITY-REVIEW H1: hide CPU work in children that are auto-reaped
+/// (SIGCHLD ignored), whose CPU time never reaches the parent's /proc counters.
+fn reap_hide() {
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+    }
+    let mut forked = 0;
+    for _ in 0..3 {
+        match unsafe { libc::fork() } {
+            0 => {
+                let t = std::time::Instant::now();
+                while t.elapsed().as_millis() < 400 {
+                    std::hint::black_box(0u64);
+                }
+                unsafe { libc::_exit(0) };
+            }
+            -1 => eprintln!("fork blocked: {}", std::io::Error::last_os_error()),
+            _ => forked += 1,
+        }
+    }
+    if forked > 0 {
+        std::thread::sleep(std::time::Duration::from_millis(600)); // children done and auto-reaped
+        eprintln!("forked {forked} hidden CPU children");
+    }
 }
 
 fn main() {
@@ -67,6 +105,11 @@ fn main() {
     out.flush().unwrap();
     let (seed, first, n) = parse_run_line(&lines.next().unwrap().unwrap()).unwrap();
     let model = Model::generate(params, seed);
+    if mode == "reap-hide" {
+        reap_hide();
+    }
+    // "ignore-first": a solver that assumes units always start at 0 (SECURITY-REVIEW S2).
+    let first = if mode == "ignore-first" { 0 } else { first };
     let units: Vec<u64> = (first..first + n).collect();
     let mut digests = model.unit_digests(&units);
     match mode.as_str() {

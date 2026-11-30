@@ -167,13 +167,13 @@ fn fail(ctx: &Ctx, reason: &str, report: &mut Value) -> ! {
     std::process::exit(1)
 }
 
-fn write_json(p: &Path, v: &Value) {
+fn write_json(p: &Path, v: &Value) -> bool {
     let tmp = p.with_extension("json.tmp");
-    if std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap() + "\n").is_ok() {
-        let _ = std::fs::rename(&tmp, p);
-    } else {
+    let ok = std::fs::write(&tmp, serde_json::to_string_pretty(v).unwrap() + "\n").is_ok() && std::fs::rename(&tmp, p).is_ok();
+    if !ok {
         eprintln!("warning: could not write {}", p.display());
     }
+    ok
 }
 
 fn append_tsv(ctx: &Ctx, status: &str, score: Option<f64>, median_s: Option<f64>, note: &str) {
@@ -198,6 +198,12 @@ fn append_tsv(ctx: &Ctx, status: &str, score: Option<f64>, median_s: Option<f64>
     }
 }
 
+/// `TPOW_ALLOW_FORK=1` disables the no-new-processes filter (debugging only;
+/// such runs are never official because the CPU budget is then unenforceable).
+fn allow_fork() -> bool {
+    std::env::var_os("TPOW_ALLOW_FORK").is_some_and(|v| v == "1")
+}
+
 fn setup_for<'a>(ctx: &'a Ctx, label: &str) -> WorkerSetup<'a> {
     WorkerSetup {
         solver: &ctx.args.solver,
@@ -209,6 +215,8 @@ fn setup_for<'a>(ctx: &'a Ctx, label: &str) -> WorkerSetup<'a> {
         init_timeout: Duration::from_secs(ctx.lb.init_timeout_s),
         run_timeout: Duration::from_secs(ctx.lb.trial_timeout_s),
         stderr_prefix: format!("[worker:{label}]"),
+        forbid_processes: !allow_fork(),
+        quiet_stderr: std::env::var_os("TPOW_QUIET_WORKER").is_some_and(|v| v == "1"),
     }
 }
 
@@ -234,6 +242,10 @@ fn main() {
     });
     let params = Params::by_name(&lb.function).unwrap();
     let out_dir = args.out_dir.clone();
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        eprintln!("tpow-bench: cannot create output directory {}: {e}", out_dir.display());
+        std::process::exit(2)
+    }
     let _ = std::fs::remove_file(out_dir.join("score.json"));
     let overrides = args.units.is_some() || args.warmup.is_some() || args.trials.is_some() || args.audit.is_some();
     let n_units = args.units.unwrap_or(lb.units_per_trial).max(2);
@@ -309,6 +321,24 @@ fn main() {
     }
     println!("  sandbox     : {}", if ctx.use_bwrap { "bubblewrap" } else { "NONE" });
     report["sandbox"] = json!(if ctx.use_bwrap { "bwrap" } else { "none" });
+    if allow_fork() {
+        eprintln!("!! TPOW_ALLOW_FORK=1: workers may create processes, the CPU budget is not enforceable (never official)");
+    }
+    report["allow_fork"] = json!(allow_fork());
+    // Fail closed if the selected GPU's device node is unknown: the sandbox
+    // would otherwise expose no GPU (or, before the fix, every GPU). H5.
+    if let Some(g) = ctx.gpu.as_mut() {
+        if let Some(m) = std::env::var("TPOW_GPU_MINOR").ok().and_then(|v| v.parse().ok()) {
+            g.device_minor = Some(m);
+        }
+        if ctx.use_bwrap && g.device_minor.is_none() {
+            let reason = format!(
+                "cannot determine /dev/nvidia<minor> of GPU {} (bus {}); refusing to guess. Set TPOW_GPU_MINOR if /proc/driver/nvidia is unavailable",
+                g.index, g.pci_bus_id
+            );
+            fail(&ctx, &reason, &mut report);
+        }
+    }
 
     let (round, beacon_rand, beacon_json) = load_beacon(&ctx.args.beacon);
     report["beacon"] = json!({"round": round, "randomness": to_hex(&beacon_rand), "raw": beacon_json});
@@ -349,8 +379,11 @@ fn main() {
         // Private randomness is drawn only now, after the worker declared READY.
         let nonce = rng::os_random::<32>();
         let seed = derive_seed(&beacon_rand, round, &nonce, t);
+        // Random unit range, so the ABI's `first_unit` path is exercised and a
+        // solver cannot assume units start at 0 (S2). Well inside the u < 2^59 domain.
+        let first_unit = rng::below(1u64 << 40);
         let sampler = ctx.gpu.as_ref().and_then(|g| Sampler::start(g.index, 100));
-        let res = w.run(&seed, 0, n_units);
+        let res = w.run(&seed, first_unit, n_units);
         let tel = sampler.map(|s| s.stop()).unwrap_or_default();
         let out = res.unwrap_or_else(|e| fail(&ctx, &format!("trial {t} ({phase}): {e}"), &mut report));
         let tops = ops_trial / out.seconds / 1e12;
@@ -358,7 +391,7 @@ fn main() {
 
         let model = Model::generate(ctx.params, seed);
         let idx = rng::audit_indices(n_units, k_audit);
-        let bad = audit(&model, &out.digests, 0, &idx);
+        let bad = audit(&model, &out.digests, first_unit, &idx);
         audited_total += idx.len() as u64;
         let gpu_col = if tel.samples > 0 {
             format!("sm {:>5.0} MHz {:>4.0} W {:>3.0} C", tel.sm_clock_mhz_mean, tel.power_w_mean, tel.temp_c_max)
@@ -372,11 +405,11 @@ fn main() {
         trials_json.push(json!({
             "trial": t, "phase": phase, "seconds": out.seconds, "tops": tops,
             "cpu_seconds": out.cpu_seconds, "cpu_cores": cores, "init_seconds": out.init_seconds,
-            "nonce": to_hex(&nonce), "seed": to_hex(&seed), "telemetry": tel, "thermal_gate": gate,
+            "nonce": to_hex(&nonce), "seed": to_hex(&seed), "first_unit": first_unit, "telemetry": tel, "thermal_gate": gate,
             "audit": {
                 "units": idx.len(),
                 "failures": bad.len(),
-                "sample": idx.iter().take(16).map(|&i| json!({"unit": i, "digest": to_hex(&out.digests[i as usize*16..i as usize*16+16])})).collect::<Vec<_>>(),
+                "sample": idx.iter().take(16).map(|&i| json!({"unit": first_unit + i, "digest": to_hex(&out.digests[i as usize*16..i as usize*16+16])})).collect::<Vec<_>>(),
             },
         }));
         report["trials"] = json!(trials_json);
@@ -385,9 +418,9 @@ fn main() {
         }
         if let Some(req) = ctx.lb.gpu.as_ref().filter(|r| r.peak_int8_dense_tops > 0.0) {
             let max_clock = ctx.gpu.as_ref().map(|g| g.clocks_max_sm_mhz).filter(|c| c.is_finite()).unwrap_or(req.peak_reference_clock_mhz);
-            let ceiling = req.peak_int8_dense_tops * (max_clock / req.peak_reference_clock_mhz).max(1.0) * 1.03;
+            let ceiling = req.peak_int8_dense_tops * (max_clock / req.peak_reference_clock_mhz).max(1.0) * 1.03 + req.ceiling_extra_tops;
             if tops > ceiling {
-                fail(&ctx, &format!("trial {t}: {tops:.1} TOPS exceeds the physical ceiling {ceiling:.1} TOPS of this GPU; result rejected for review"), &mut report);
+                fail(&ctx, &format!("trial {t}: {tops:.1} TOPS exceeds the physical ceiling {ceiling:.1} TOPS of this host; result held for human review (not a verdict on correctness: all audits passed)"), &mut report);
             }
         }
         if t < n_warm {
@@ -410,7 +443,7 @@ fn main() {
     let score = ops_trial / med_s / 1e12;
     let tmin = meas_tops.iter().cloned().fold(f64::INFINITY, f64::min);
     let tmax = meas_tops.iter().cloned().fold(0.0, f64::max);
-    let official = ctx.lb.official && !overrides && ctx.use_bwrap;
+    let official = ctx.lb.official && !overrides && ctx.use_bwrap && !allow_fork();
     let tel_med = |f: &dyn Fn(&TelemetrySummary) -> f64| {
         let v: Vec<f64> = meas_tel.iter().map(f).filter(|x| x.is_finite()).collect();
         if v.is_empty() { Value::Null } else { json!(median(&v)) }
@@ -445,7 +478,9 @@ fn main() {
         "gpu": ctx.gpu.as_ref().map(|g| g.name.clone()),
     });
     let score_json = json!({"score": (score * 1000.0).round() / 1000.0, "metrics": metrics});
-    write_json(&out_dir.join("score.json"), &score_json);
+    if !write_json(&out_dir.join("score.json"), &score_json) {
+        fail(&ctx, "could not write score.json", &mut report);
+    }
     report["status"] = json!("OK");
     report["score"] = score_json.clone();
     report["finished_unix"] = json!(now_unix());

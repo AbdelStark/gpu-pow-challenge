@@ -53,9 +53,14 @@ fn leaderboard(dir: &Path, patch: &[(&str, Value)]) -> PathBuf {
 }
 
 fn bench(dir: &Path, lb: &Path, solver: &Path) -> (bool, String) {
+    bench_env(dir, lb, solver, &[])
+}
+
+fn bench_env(dir: &Path, lb: &Path, solver: &Path, env: &[(&str, &str)]) -> (bool, String) {
     let out = Command::new(BENCH)
         .args(["--leaderboard", lb.to_str().unwrap(), "--solver", solver.to_str().unwrap(), "--out-dir", dir.to_str().unwrap()])
         .env("TPOW_EVIL_TARGET", "secret-harness-env")
+        .envs(env.iter().copied())
         .output()
         .unwrap();
     let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -147,4 +152,48 @@ fn exiting_right_after_output_is_rejected() {
     let (ok, text) = bench(&d, &leaderboard(&d, &[]), &evil("exit-early", &d));
     assert!(!ok);
     assert!(text.contains("must stay alive"), "{text}");
+}
+
+// ── Regression tests for docs/SECURITY-REVIEW.md ─────────────────────────────
+
+/// H1: CPU work hidden in auto-reaped child processes is invisible to /proc
+/// accounting, so workers may not create processes at all (threads are fine).
+/// Holds with and without bubblewrap (the harness installs the filter itself).
+#[test]
+fn child_processes_are_blocked() {
+    let d = tmpdir("reaphide");
+    let (ok, text) = bench(&d, &leaderboard(&d, &[]), &evil("reap-hide", &d));
+    assert!(ok, "threads must keep working under the filter: {text}");
+    assert!(text.contains("fork blocked"), "{text}");
+    assert!(!text.contains("hidden CPU children"), "a worker created processes: {text}");
+}
+
+/// S2: timed trials use a random first unit; a solver that assumes 0 is caught.
+#[test]
+fn solver_ignoring_first_unit_fails_audit() {
+    let d = tmpdir("ignorefirst");
+    let (ok, text) = bench(&d, &leaderboard(&d, &[]), &evil("ignore-first", &d));
+    assert!(!ok);
+    assert!(text.contains("audit failed"), "{text}");
+}
+
+/// H3: in quiet mode (ranked CI) worker stderr never reaches the harness log.
+#[test]
+fn quiet_mode_drops_worker_stderr() {
+    let d = tmpdir("quiet");
+    let (ok, text) = bench_env(&d, &leaderboard(&d, &[]), &evil("reap-hide", &d), &[("TPOW_QUIET_WORKER", "1")]);
+    assert!(ok, "{text}");
+    assert!(!text.contains("fork blocked"), "worker stderr leaked: {text}");
+    assert!(text.contains("worker stderr lines dropped"), "{text}");
+}
+
+/// H7: a run that cannot write its score must not report success.
+#[test]
+fn unwritable_output_fails() {
+    let d = tmpdir("unwritable");
+    let not_a_dir = d.join("file");
+    std::fs::write(&not_a_dir, b"x").unwrap();
+    let (ok, text) = bench(&not_a_dir, &leaderboard(&d, &[]), Path::new(CPU_SOLVER));
+    assert!(!ok, "{text}");
+    assert!(!text.contains("tpow-bench OK"), "{text}");
 }

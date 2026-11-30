@@ -58,7 +58,19 @@ jobs:
       - name: Fetch pinned CUTLASS
         run: tools/fetch-cutlass.sh
 
+      - name: Rust and Python references agree at the unit-domain boundary (SPEC.md §5)
+        run: |
+          set -euo pipefail
+          seed=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
+          last=$(( (1 << 61) - 1 ))   # tpow-tiny: u < 2^64 / (m*e/32) = 2^61
+          rust=$(./target/release/tpow-kat digests tpow-tiny "$seed" "$last" 1)
+          py=$(python3 reference/tpow_ref.py digests tpow-tiny "$seed" "$last" 1)
+          echo "rust $rust / python $py"; [[ "$rust" == "$py" ]]
+          ! python3 reference/tpow_ref.py digests tpow-tiny "$seed" $(( 1 << 61 )) 1 2>/dev/null
+
       - name: Compile every solver for sm_90a (same script and flags as benchmark.sh)
+        env:
+          TPOW_BUILD_SANDBOX: required
         run: |
           set -euo pipefail
           for d in solvers/*/; do

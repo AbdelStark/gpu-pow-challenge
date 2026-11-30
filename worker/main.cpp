@@ -97,6 +97,15 @@ int main() {
             if (hi < 0 || lo < 0) return 1;
             seed[i] = static_cast<uint8_t>(hi << 4 | lo);
         }
+        // Unit domain (SPEC.md §5): every PRG block index of every unit must fit
+        // in the u64 counter, i.e. first + n <= 2^64 / (m*e/32). Beyond that the
+        // counter wraps and units alias each other.
+        const unsigned __int128 limit = ((unsigned __int128)1 << 64) / ((unsigned __int128)p.m * (p.e / 32));
+        if ((unsigned __int128)first + n > limit) {
+            std::fprintf(stderr, "worker: unit range [%llu, %llu + %llu) outside the domain u < 2^64/(m*e/32)\n",
+                         first, first, n);
+            return 1;
+        }
         EmitState st;
         st.expected = n;
         if (tpow_run(seed, first, n, emit, &st) != 0) {

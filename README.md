@@ -162,8 +162,14 @@ int tpow_run(const uint8_t seed[32], uint64_t first_unit, uint64_t n_units,
 
 * All conformance digests and all audited digests are bit-exact. There is no tolerance.
 * The worker emits exactly `16n` bytes after `RUN`, before the trial timeout (600 s).
-* GPU-only tracks: ≤ 2.0 CPU cores on average in the timed window.
+* GPU-only tracks: ≤ 2.0 CPU cores on average in the timed window. The worker is a
+  single process (threads are fine; `fork`/`clone` of processes fails with `EPERM`).
+* `tpow_run` honours `first_unit`: timed trials start at a random unit below 2^40.
 * The GPU is the leaderboard's model at its default power limit, and the result is physically plausible.
+
+Only scores produced by the organiser's ranked CI runner count. `"official": true`
+in a locally produced `score.json` means the configuration allowed an official
+result; it is not an attestation.
 
 There is no partial credit. Faking even 0.1% of units is caught with
 probability > 99.9% over a run, and buys less speed than measurement noise.
@@ -186,6 +192,8 @@ them as leads: verify claims and re-run the benchmark before relying on them.
 | `AGENTS.md` | rules and loop for optimising agents |
 | `docs/RESEARCH.md` | candidate selection, prior art, hardware analysis, attacks, roadmap |
 | `docs/HARNESS.md` | harness architecture, timing, audits, sandbox, threat table |
+| `docs/SECURITY-REVIEW.md` | pre-launch cryptanalysis and red team: methodology, findings, fixes |
+| `security/` | analysis scripts and proof-of-concept attacks behind the review (all blocked now) |
 | `src/` | Rust reference (`spec`, `prg`, `model`, `kernels`), trusted harness (`harness/`, `bin/tpow-bench.rs`), CPU reference solver, KAT tool |
 | `worker/` | protected solver ABI and protocol main |
 | `solvers/<track>/` | **editable** GPU solvers (baseline: cuBLASLt + SHA-256 kernels) |

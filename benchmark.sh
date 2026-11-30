@@ -8,6 +8,9 @@
 #         TPOW_SOLVER_SRC  solver source dir (default solvers/<track>, else solvers/h100-sxm)
 #         NVCC             path to nvcc (default: PATH, then /usr/local/cuda/bin/nvcc)
 #         TPOW_GPU_INDEX   GPU index (default 0)
+#         TPOW_BUILD_SANDBOX  auto|required|off: compile the untrusted solver in bubblewrap
+#         TPOW_QUIET_WORKER   1 = drop worker stderr (ranked CI; logs may be public)
+#         TPOW_ALLOW_FORK     1 = let workers create processes (debug only, never official)
 #
 # Steps:
 #   1. clean stale outputs (a submission can never pre-seed a score)
@@ -58,7 +61,7 @@ else
   NVCC="$NVCC" tools/build-solver.sh "$SRC" "$ARCH" "$BUILD/solver"
   SOLVER="$ROOT/$BUILD/solver"
   CUDA_LIB="$(dirname "$(dirname "$NVCC")")/lib64"
-  # The sandbox hides /home and /root; expose the CUDA libs the solver links.
+  # The sandbox shows only an allow-list of system paths; also bind the CUDA libs the solver links.
   export TPOW_WORKER_LD_LIBRARY_PATH="${TPOW_WORKER_LD_LIBRARY_PATH:-$CUDA_LIB}"
 fi
 

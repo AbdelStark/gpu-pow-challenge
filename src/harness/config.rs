@@ -17,6 +17,10 @@ pub struct GpuRequirement {
     /// Fail if the board power limit differs from its default (capped or raised).
     #[serde(default = "yes")]
     pub require_default_power_limit: bool,
+    /// Extra TOPS added to the physical ceiling for compute the track allows
+    /// besides the GPU's tensor cores (the host CPU on the GPU+CPU red-team track).
+    #[serde(default)]
+    pub ceiling_extra_tops: f64,
 }
 
 fn yes() -> bool {

@@ -40,7 +40,8 @@ impl Model {
         let p = &self.params;
         let row_bytes = p.e as u64;
         assert_eq!(out.len() as u64, p.m as u64 * row_bytes);
-        let first_row = unit.checked_mul(p.m as u64).expect("unit index overflow");
+        assert!(unit < p.unit_limit(), "unit {unit} outside the domain u < {} (SPEC.md §5)", p.unit_limit());
+        let first_row = unit * p.m as u64;
         let first_block = first_row * (row_bytes / 32);
         // SAFETY: i8 and u8 have identical size and alignment.
         let bytes: &mut [u8] =
@@ -132,6 +133,19 @@ mod tests {
                 assert_eq!(&y[r * p.h as usize..(r + 1) * p.h as usize], &want[..]);
             }
         }
+    }
+
+    #[test]
+    fn last_valid_unit_works_and_first_invalid_is_rejected() {
+        let p = Params::V1;
+        let model = Model::generate(p, [5u8; 32]);
+        let n = (p.m * p.e) as usize;
+        let (mut a, mut b) = (vec![0i8; n], vec![0i8; n]);
+        model.input_rows(p.unit_limit() - 1, &mut a);
+        model.input_rows(0, &mut b);
+        assert_ne!(a, b);
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| model.input_rows(p.unit_limit(), &mut a)));
+        assert!(r.is_err(), "unit 2^59 must be rejected (it would alias unit 0)");
     }
 
     #[test]

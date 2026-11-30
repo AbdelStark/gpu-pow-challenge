@@ -9,5 +9,6 @@ pub mod gpu;
 pub mod procstat;
 pub mod rng;
 pub mod sandbox;
+pub mod seccomp;
 pub mod stats;
 pub mod worker;
