@@ -181,6 +181,7 @@ Exact algorithmic speedups on TPoW-v1 are allowed and encouraged in public submi
 | [`SPEC.md`](SPEC.md) | normative TPoW-v1 definition |
 | [`AGENTS.md`](AGENTS.md) | autonomous optimisation and verification playbook for agents |
 | [`docs/AUTORESEARCH.md`](docs/AUTORESEARCH.md) | Lucid x Yukon collaborative protocol, shared memory discipline and governance |
+| [`INTEGRATION.md`](INTEGRATION.md) | deployment profile: actors, epoch flow, Merkle commitment, chip binding, occupancy accounting |
 | [`docs/RESEARCH.md`](docs/RESEARCH.md) | candidate selection, prior art, hardware roofline, attacks and roadmap |
 | [`docs/HARNESS.md`](docs/HARNESS.md) | harness architecture, timing, audits, sandbox and threat table |
 | [`docs/SECURITY-REVIEW.md`](docs/SECURITY-REVIEW.md) | cryptanalysis and harness red-team passes: methodology, findings and fixes |
