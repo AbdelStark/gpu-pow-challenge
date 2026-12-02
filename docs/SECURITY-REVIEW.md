@@ -214,7 +214,7 @@ SPEC §5 originally allowed any `u64` `u` where `u * m` did not overflow (`u < 2
 
 ### M1 (Medium, open): burst score vs sustained deployment threshold
 
-Ranked trials take ~`4.6 s` at peak from a GPU cooled to `<= 45 C`. Power-limit steady state settles in milliseconds, while thermal steady state on a `700 W` SXM module takes tens of seconds to minutes. Calibrating a deployment threshold `(1 - eps) * bound` from a cold-start burst score forces verifiers to widen `eps` for honest hot racks, directly expanding covert capacity. Keep burst scores for fast iteration and publish a sustained hot-box score (e.g. 10 x 60 s back-to-back, no thermal gate) for leaderboard leaders before calibrating deployment thresholds.
+Ranked trials take ~`4.6 s` at peak from a GPU cooled to `<= 45 C`. Power-limit steady state settles in milliseconds, while thermal steady state on a `700 W` SXM module takes tens of seconds to minutes. Slurm job `8105` measured this directly: the die drops below the `45 C` gate about `2 s` after each trial, but the heatsink stays warm, so the temperature at `RUN` climbed from `31 C` to `45 C` over one ranked run and throughput drifted down `1.1%` (`docs/HARNESS.md` §3). Calibrating a deployment threshold `(1 - eps) * bound` from a cold-start burst score forces verifiers to widen `eps` for honest hot racks, directly expanding covert capacity. Keep burst scores for fast iteration and publish a sustained hot-box score (e.g. 10 x 60 s back-to-back, no thermal gate) for leaderboard leaders before calibrating deployment thresholds.
 
 ### M2 (Low, open): organiser nonce grinding and unverified drand signature
 
