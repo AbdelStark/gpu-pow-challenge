@@ -46,7 +46,19 @@ jobs:
           persist-credentials: false
           submodules: false
           lfs: false
-          clean: true
+          # Cleaned in the next step instead, keeping the build caches.
+          clean: false
+
+      # Wipe every untracked and ignored file except the trusted harness build
+      # (target/) and pinned CUTLASS, so each submission skips a cold cargo build
+      # and a 174 MB clone. Neither is writable by solver code (its compile and run
+      # sandboxes only get private scratch dirs); cargo rebuilds on any harness,
+      # lockfile or toolchain change, and fetch-cutlass.sh re-verifies the pinned
+      # commit and a clean tree on every run.
+      - name: Clean trusted tree (keep harness build and CUTLASS)
+        working-directory: trusted
+        shell: bash
+        run: git clean -ffdx -e /target -e /third_party/cutlass
 
       - name: Checkout submission (untrusted)
         uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5.0.1
