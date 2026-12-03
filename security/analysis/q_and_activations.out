@@ -48,10 +48,11 @@ A4. Does the lattice give a shortcut? Evaluating q(c mod P, b) at hidden-layer
     P=  50549 (15.6 bits): emp P[eq uns]=0.996153  emp P[eq ctr]=0.996158  anal p_err=3.79e-03  unit fail=100.00%
     P= 364789 (18.5 bits): emp P[eq uns]=0.999918  emp P[eq ctr]=0.999928  anal p_err=7.11e-05  unit fail=100.00%
     P=2604072 (21.3 bits): emp P[eq uns]=0.999997  emp P[eq ctr]=1.000000  anal p_err=1.02e-09  unit fail=  0.03%
-    Even for 22-bit P = 2,604,072 (where centered mod almost never wraps at 3.7 sigma),
-    c mod P is still an exact integer dot product on 8-bit operands. Accumulator width
-    is not the tensor-core bottleneck, and non-power-of-two moduli cannot use hardware
-    wrap-around. Conclusion: real algebraic property of q to document, not an attack.
+    Only the 22-bit P = 2,604,072 stays under the 1.5e-9 audit tolerance (centered mod wraps
+    beyond 3.7 sigma), and no narrower modulus can: every wrap flips q with probability
+    >= 2^-24, which forces P >= 1.57M = 2^20.6 against the 20.5 bits of entropy in c
+    (shortcut_cost_model.py, section 6). The lattice discards nothing about c.
+    Conclusion: real algebraic property of q to document, not an attack.
 
 ==============================================================================
 PART B: validation of this float64-BLAS pipeline against tests/vectors/tpow-v1.json units [0, 1, 2, 3]: BIT-EXACT (0.6s)
