@@ -188,9 +188,9 @@ fn parse_gpu_minor_override(
     }
 }
 
-/// Default power-limit gate: both readings must be finite and within 1 W.
-fn power_limit_matches_default(limit_w: f64, default_w: f64) -> bool {
-    limit_w.is_finite() && default_w.is_finite() && (limit_w - default_w).abs() <= 1.0
+/// Power-limit gate: both values must be finite and within 1 W.
+fn power_limit_matches(limit_w: f64, want_w: f64) -> bool {
+    limit_w.is_finite() && want_w.is_finite() && (limit_w - want_w).abs() <= 1.0
 }
 
 /// Physical ceiling for one trial (TOPS):
@@ -455,13 +455,26 @@ fn main() {
             }
         }
         if req.require_default_power_limit
-            && !power_limit_matches_default(g.power_limit_w, g.power_default_limit_w)
+            && !power_limit_matches(g.power_limit_w, g.power_default_limit_w)
         {
             fail(
                 &ctx,
                 &format!(
                     "power limit {} W differs from default {} W (or could not be read)",
                     g.power_limit_w, g.power_default_limit_w
+                ),
+                &mut report,
+            );
+        }
+        if let Some(want_w) = req
+            .power_limit_w
+            .filter(|w| !power_limit_matches(g.power_limit_w, *w))
+        {
+            fail(
+                &ctx,
+                &format!(
+                    "power limit {} W differs from the {want_w} W this leaderboard requires (or could not be read)",
+                    g.power_limit_w
                 ),
                 &mut report,
             );
@@ -756,12 +769,12 @@ mod tests {
 
     #[test]
     fn power_limit_gate_fails_closed_on_nan() {
-        assert!(power_limit_matches_default(700.0, 700.0));
-        assert!(power_limit_matches_default(699.5, 700.0));
-        assert!(!power_limit_matches_default(650.0, 700.0));
-        assert!(!power_limit_matches_default(f64::NAN, 700.0));
-        assert!(!power_limit_matches_default(700.0, f64::NAN));
-        assert!(!power_limit_matches_default(f64::INFINITY, 700.0));
+        assert!(power_limit_matches(700.0, 700.0));
+        assert!(power_limit_matches(699.5, 700.0));
+        assert!(!power_limit_matches(650.0, 700.0));
+        assert!(!power_limit_matches(f64::NAN, 700.0));
+        assert!(!power_limit_matches(700.0, f64::NAN));
+        assert!(!power_limit_matches(f64::INFINITY, 700.0));
 
         // TPOW_GPU_MINOR override: unset/empty -> None, valid integer -> Some, invalid -> Err.
         assert_eq!(

@@ -3,7 +3,7 @@
 #
 #   ./benchmark.sh [--track <name>] [--note "what I tried"] [extra tpow-bench args]
 #
-# Tracks: leaderboards/<name>.json (h100-sxm, h200-sxm, h100-sxm-gpucpu, local-gpu, dev-cpu).
+# Tracks: leaderboards/<name>.json (h100-sxm, h100-nvl, h200-sxm, h100-sxm-gpucpu, local-gpu, dev-cpu).
 # Env:    TPOW_TRACK          default track (h100-sxm)
 #         TPOW_SOLVER_SRC     solver source dir (default solvers/<track>, or solvers/h100-sxm for local-gpu)
 #         NVCC                path to nvcc (default: PATH, then /usr/local/cuda/bin/nvcc)
