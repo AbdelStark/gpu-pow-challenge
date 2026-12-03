@@ -49,6 +49,7 @@ GPU_REQ_KEYS = {
     "peak_int8_dense_tops",
     "peak_reference_clock_mhz",
     "require_default_power_limit",
+    "power_limit_w",
     "ceiling_extra_tops",
 }
 

@@ -63,6 +63,8 @@ Each ranked trial processes `2^22` units (`9.06e15` INT8 ops), taking about 4.58
 
 It is still a burst measurement, and the thermal gate does not reset the module to a common state. In job `8105` the `45 C` gate passed within `0.02-0.54 s` on every trial: the die reading falls below `45 C` about `2 s` after a `700 W` trial ends, but the heatsink holds its heat (`40 C` after `9.5 s`, `35 C` after `30 s`, back to the `30 C` idle floor only after several minutes). The temperature at `RUN` therefore climbed `31 → 37 → 40 → 43 → 45 → 45 → 45 C` across the 7 trials and throughput fell monotonically by `1.1%` (`860.9` to `851.7` TOPS). A stricter gate (e.g. `<= 38 C`) would cost roughly `15-30 s` per trial. Thermal steady state on a 700 W SXM module takes longer still, so deployment thresholds need a separate sustained measurement (`docs/SECURITY-REVIEW.md`, M1).
 
+The air-cooled H100 NVL card behaves differently. With a CUDA context open it idles at `47-48 C`, so a `45 C` gate timed out at `180 s` before 6 of 7 trials (Slurm job `8355` on `h100-nvl-1-1-cc`, a `21 min` run). `h100-nvl` therefore gates at `55 C`: waits of `11-22 s` and a `4.4 min` run, for a score within `0.4%` of the fully cooled one (`solvers/h100-nvl/memory/README.md`).
+
 ## 4. Seeds and public drand anchoring
 
 ```
@@ -88,10 +90,10 @@ Three independent reference implementations (Rust, Python/numpy, and CUDA device
 
 | Check | Rule | Rationale |
 |---|---|---|
-| GPU identity | product name must match `name_must_contain` and avoid `name_must_not_contain` (e.g. H100, not PCIe/NVL) | one hardware spec per leaderboard |
-| Power limit | both `power.limit` and `power.default_limit` must be finite and within 1 W (fails closed on `[N/A]`) | no capped or raised board power |
+| GPU identity | product name must match `name_must_contain` and avoid `name_must_not_contain` (`h100-sxm`: H100, not PCIe/NVL; `h100-nvl`: H100 NVL) | one hardware spec per leaderboard |
+| Power limit | both `power.limit` and `power.default_limit` must be finite and within 1 W (fails closed on `[N/A]`). `h100-nvl` sets `power_limit_w: 400` instead and checks `power.limit` against it, because that card's driver default is `310 W` and an operator can raise it to the `400 W` maximum | no capped or raised board power |
 | Quiescence | zero compute PIDs and utilisation `< 5%` before starting; ignores non-numeric `No running processes found` lines and fails closed on `nvidia-smi` errors | blocks shared-box interference |
-| Thermal gate | waits after `READY` and before seed draw until `<= 45 C` (max 180 s); timeout is recorded in `run.json` (`reached: false`) and non-fatal | run-to-run comparability (bounds the starting die temperature only, not heatsink heat soak; §3) |
+| Thermal gate | waits after `READY` and before seed draw until `<= 45 C` on the SXM tracks or `<= 55 C` on `h100-nvl` (`thermal_gate_c`, max 180 s); timeout is recorded in `run.json` (`reached: false`) and non-fatal | run-to-run comparability (bounds the starting die temperature only, not heatsink heat soak; §3) |
 | Physical ceiling | rejects any trial with non-finite TOPS or `TOPS > peak_int8_dense_tops * max(1.0, max_clock_mhz / peak_reference_clock_mhz) * 1.03 + ceiling_extra_tops` (`+600` on `h100-sxm-gpucpu`, `0` on GPU-only tracks) | holds impossible scores for human review rather than ruling on correctness |
 | CPU budget | GPU-only tracks enforce `<= 2.0` average CPU cores on every timed trial (warm-up and measured) from fail-closed `/proc` tree accounting (`utime+stime+cutime+cstime`, root PID must be visible); single-process seccomp closes auto-reaped child hiding (§2) | keeps GPU tracks GPU-only; lifted on `h100-sxm-gpucpu` |
 | GPU isolation | only the selected GPU's `/dev/nvidia<minor>` is bound (full PCI bus ID matched first; non-zero high PCI domains are never truncated); aborts if minor is unknown or device node is missing (`TPOW_GPU_MINOR` overrides); immediately after the final digest byte (before the 0.5 s grace wait), checks `nvidia-smi --query-compute-apps` across all host GPUs so no worker PID holds a foreign context | `CUDA_VISIBLE_DEVICES` alone is advisory (H5) |

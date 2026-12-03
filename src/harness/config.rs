@@ -17,6 +17,10 @@ pub struct GpuRequirement {
     /// Fail if the board power limit differs from its default (capped or raised).
     #[serde(default = "yes")]
     pub require_default_power_limit: bool,
+    /// Board power limit (W) the leaderboard is specified at, for cards whose
+    /// driver default is not it (H100 NVL: default 310 W, specified up to 400 W).
+    #[serde(default)]
+    pub power_limit_w: Option<f64>,
     /// Extra TOPS added to the physical ceiling for compute the track allows
     /// besides the GPU's tensor cores (the host CPU on the GPU+CPU red-team track).
     #[serde(default)]
@@ -141,6 +145,11 @@ impl Leaderboard {
             if !g.ceiling_extra_tops.is_finite() || g.ceiling_extra_tops < 0.0 {
                 return Err("gpu.ceiling_extra_tops must be finite and non-negative".into());
             }
+            if let Some(w) = g.power_limit_w {
+                if !w.is_finite() || w <= 0.0 {
+                    return Err("gpu.power_limit_w must be finite and positive".into());
+                }
+            }
         }
         Ok(())
     }
@@ -202,6 +211,10 @@ mod tests {
 
         let mut bad = base.clone();
         bad.gpu.as_mut().unwrap().ceiling_extra_tops = -1.0;
+        assert!(bad.validate().is_err());
+
+        let mut bad = base.clone();
+        bad.gpu.as_mut().unwrap().power_limit_w = Some(f64::NAN);
         assert!(bad.validate().is_err());
 
         let mut bad = base.clone();

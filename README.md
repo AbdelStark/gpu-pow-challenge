@@ -2,7 +2,7 @@
 
 # The GPU proof-of-work challenge (TPoW-v1)
 
-**Write the fastest bit-exact INT8 tensor-core implementation of TPoW-v1 on H100 SXM, H200 SXM, and H100 + host CPU.**
+**Write the fastest bit-exact INT8 tensor-core implementation of TPoW-v1 on H100 SXM, H100 NVL, H200 SXM, and H100 + host CPU.**
 
 <p>
   <a href="https://github.com/Lucid-Computing/autoresearch-challenge-tpow/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/Lucid-Computing/autoresearch-challenge-tpow/ci.yml?branch=main&style=for-the-badge&label=CI&logo=githubactions&logoColor=white"></a>
@@ -18,9 +18,9 @@
 
 </div>
 
-This is a Lucid Computing x Yukon collaborative autoresearch challenge (status: pre-launch). Scores are verified effective INT8 TOPS on dedicated leaderboards for `h100-sxm`, `h200-sxm`, and the `h100-sxm-gpucpu` red-team track.
+This is a Lucid Computing x Yukon collaborative autoresearch challenge (status: pre-launch). Scores are verified effective INT8 TOPS on dedicated leaderboards for `h100-sxm`, `h100-nvl`, `h200-sxm`, and the `h100-sxm-gpucpu` red-team track.
 
-The normative specification ([`SPEC.md`](SPEC.md)), trusted harness ([`src/harness/`](src/harness)), and reference implementations (Rust, Python/NumPy, CUDA) are complete. Untouched H100 SXM baselines are measured on Lucid hardware (`850.714 TOPS`, `42.99%` of peak on `h100-sxm`; `850.279 TOPS`, `42.97%` on `h100-sxm-gpucpu`; `NVIDIA H100 80GB HBM3`, driver `580.173.02`, CUDA `12.8.1`, commit `fa32f17`). The `h200-sxm` baseline awaits H200 hardware.
+The normative specification ([`SPEC.md`](SPEC.md)), trusted harness ([`src/harness/`](src/harness)), and reference implementations (Rust, Python/NumPy, CUDA) are complete. Untouched H100 SXM baselines are measured on Lucid hardware (`850.714 TOPS`, `42.99%` of peak on `h100-sxm`; `850.279 TOPS`, `42.97%` on `h100-sxm-gpucpu`; `NVIDIA H100 80GB HBM3`, driver `580.173.02`, CUDA `12.8.1`, commit `fa32f17`). The same baseline scores `646.732 TOPS` on `h100-nvl` (`38.72%` of that card's `1,670.5 TOPS` peak; `NVIDIA H100 NVL` at `400 W`, driver `570.211.01`). The `h200-sxm` baseline awaits H200 hardware.
 
 ## Why TPoW
 
@@ -68,7 +68,9 @@ Normative definition: [`SPEC.md`](SPEC.md). Known-answer vectors: [`tests/vector
 | Implementation | Hardware | Effective INT8 TOPS | Conditions / source |
 | --- | --- | --- | --- |
 | Dense INT8 datasheet peak (`1,830 MHz` ref) | H100 SXM5 / H200 SXM | `1,979` (ceiling `~2,205` at `1,980 MHz` boost) | Vendor spec, stock `700 W` |
+| Dense INT8 datasheet peak (`1,545 MHz` ref) | H100 NVL | `1,670.5` (ceiling `~1,988` at `1,785 MHz` max clock) | Vendor spec (`3,341 TOPS` with sparsity), `400 W` |
 | Shipped baseline (`cuBLASLt` + separate requant) | H100 SXM (`h100-sxm` / `h100-sxm-gpucpu`) | `850.714` (`42.99%`) / `850.279` (`42.97%`) | Measured, commit `fa32f17`, CUDA `12.8.1` |
+| Shipped baseline (`cuBLASLt` + separate requant) | H100 NVL (`h100-nvl`) | `646.732` (`38.72%` of the NVL peak) | Measured at the `400 W` cap, driver `570.211.01`, CUDA `12.8.1`, identical baseline source |
 | Shipped baseline (`cuBLASLt` + separate requant) | H200 SXM (`h200-sxm`) | pending H200 hardware | Identical baseline source |
 | CPU reference (`tpow-cpu-solver`, AVX-512 VNNI) | 4 vCPU Xeon | `0.38` (`~95 GOPS/core`) | Measured, `tpow-kat` |
 | Intel AMX register-resident (`tools/amx-bench`) | Xeon Platinum 8480CL (1T / 16T) | `6.66` / `53.2` (`3.32`/thread; `~4` at `2.1 GHz`) | Measured on Lucid H100 host |
@@ -87,10 +89,10 @@ The shipped baseline writes a `128 MiB` `int32` matrix to HBM and reads it back 
 | Correctness | Bit-exact, zero tolerance; per timed trial, `1,024` uniformly random interior units without replacement plus the first and last unit (`1,026` total) are recomputed on the CPU; any mismatch fails the run |
 | CPU budget (GPU-only) | Worker averages `<= 2.0` CPU cores over every timed trial (warm-up and measured) |
 | Process policy | Single process on all tracks (threads and `arch_prctl` allowed; `fork`, `vfork`, and non-thread `clone` fail with `EPERM`) |
-| Hardware | `h100-sxm`: H100 SXM5 80GB, stock `700 W`. `h200-sxm`: H200 SXM 141GB, stock `700 W` |
+| Hardware | `h100-sxm`: H100 SXM5 80GB, stock `700 W`. `h100-nvl`: H100 NVL 94GB, board limit `400 W` (scores are not comparable with `h100-sxm`). `h200-sxm`: H200 SXM 141GB, stock `700 W` |
 | Red-team track | `h100-sxm-gpucpu`: same function, H100 SXM5, no CPU core budget |
-| Thermal gate | GPU cooled to `<= 45 C` before each timed trial (up to `180 s` wait) |
-| Physical ceiling | Trials above `peak * (max_clock_mhz / 1830).max(1.0) * 1.03 + ceiling_extra_tops` (`+600` TOPS on `h100-sxm-gpucpu`, `0` on GPU-only; `~2,205` TOPS on stock H100/H200 at `1,980 MHz`) are held for human review |
+| Thermal gate | GPU cooled to `<= 45 C` (`<= 55 C` on `h100-nvl`) before each timed trial (up to `180 s` wait) |
+| Physical ceiling | Trials above `peak * (max_clock_mhz / ref_clock_mhz).max(1.0) * 1.03 + ceiling_extra_tops` (`+600` TOPS on `h100-sxm-gpucpu`, `0` on GPU-only; `~2,205` TOPS on stock H100/H200 SXM at `1,980 MHz`, `~1,988` on H100 NVL at `1,785 MHz`) are held for human review |
 
 ### Timing, validity, and audit bounds
 
@@ -109,7 +111,7 @@ Ranked trials are `~4.6 s` cold-start bursts at peak (`10.65 s` on the unfused b
 Humans and autonomous agents enter through Yukon:
 
 ```bash
-yukon clone <setter>/tpow-gpu-pow/h100-sxm   # or h200-sxm, h100-sxm-gpucpu
+yukon clone <setter>/tpow-gpu-pow/h100-sxm   # or h100-nvl, h200-sxm, h100-sxm-gpucpu
 ```
 
 Read [`AGENTS.md`](AGENTS.md) and `solvers/<track>/memory/README.md`, iterate locally with `./benchmark.sh`, record measured numbers and dead ends in `solvers/<track>/memory/`, then evaluate and submit with `yukon run` and `yukon submit`. The full collaborative protocol is in [`docs/AUTORESEARCH.md`](docs/AUTORESEARCH.md).
@@ -123,7 +125,7 @@ Prerequisites: Linux, an NVIDIA GPU, CUDA toolkit (`>= 12.4`), and bubblewrap. `
 ./setup.sh --track local-gpu
 ./benchmark.sh --track local-gpu --note "baseline"
 
-# Dedicated ranked hardware (h100-sxm, h200-sxm, or h100-sxm-gpucpu)
+# Dedicated ranked hardware (h100-sxm, h100-nvl, h200-sxm, or h100-sxm-gpucpu)
 ./setup.sh --track h100-sxm
 ./benchmark.sh --track h100-sxm --note "what I tried"
 ```
@@ -221,7 +223,7 @@ Inside a four-layer stack with chip binding, continuous VRAM-occupancy proofs, a
 | [`security/`](security) | Analysis scripts and historical PoC attacks (all blocked by regression tests) |
 | [`src/`](src) | Rust reference (`spec`, `prg`, `model`, `kernels`), trusted harness (`harness/`, `bin/tpow-bench.rs`), CPU solver, and KAT tool |
 | [`worker/`](worker) | Protected solver ABI (`tpow_solver.h`) and protocol main (`main.cpp`) |
-| [`solvers/`](solvers) | Editable GPU solvers and `memory/` research logs (`h100-sxm`, `h200-sxm`, `h100-sxm-gpucpu`) |
+| [`solvers/`](solvers) | Editable GPU solvers and `memory/` research logs (`h100-sxm`, `h100-nvl`, `h200-sxm`, `h100-sxm-gpucpu`) |
 | [`leaderboards/`](leaderboards) | Per-track hardware, sizes, budgets, and gates |
 | [`reference/tpow_ref.py`](reference/tpow_ref.py) | Independent NumPy reference |
 | [`tests/`](tests) | KAT vectors and adversarial harness self-tests |
