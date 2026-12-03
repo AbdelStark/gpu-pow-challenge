@@ -155,10 +155,11 @@ def part_a4():
         f_unit = -math.expm1(ACTS_PER_UNIT * math.log1p(-pe_anal))
         print(f"    P={P:7d} ({math.log2(P):4.1f} bits): emp P[eq uns]={1-pe_u:.6f}  "
               f"emp P[eq ctr]={1-pe_c:.6f}  anal p_err={pe_anal:.2e}  unit fail={100*f_unit:6.2f}%")
-    print("    Even for 22-bit P = 2,604,072 (where centered mod almost never wraps at 3.7 sigma),")
-    print("    c mod P is still an exact integer dot product on 8-bit operands. Accumulator width")
-    print("    is not the tensor-core bottleneck, and non-power-of-two moduli cannot use hardware")
-    print("    wrap-around. Conclusion: real algebraic property of q to document, not an attack.")
+    print("    Only the 22-bit P = 2,604,072 stays under the 1.5e-9 audit tolerance (centered mod wraps")
+    print("    beyond 3.7 sigma), and no narrower modulus can: every wrap flips q with probability")
+    print("    >= 2^-24, which forces P >= 1.57M = 2^20.6 against the 20.5 bits of entropy in c")
+    print("    (shortcut_cost_model.py, section 6). The lattice discards nothing about c.")
+    print("    Conclusion: real algebraic property of q to document, not an attack.")
 
 
 # ---------------------------------------------------------------- part B
